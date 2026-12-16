@@ -490,6 +490,19 @@ export class Stage {
     if (f && d && f.calibration) {
       const k = f.intrinsics, c = f.calibration;
       let best: Vec3 | null = null, bestCost = Infinity;
+      const boxes: number[][] = [];
+      const v3 = new THREE.Vector3();
+      this.camera.updateMatrixWorld();
+      for (const sp of this.sprites.values()) {
+        sp.mesh.updateMatrixWorld();
+        let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+        for (const [lx, ly] of [[-0.5, 0], [0.5, 0], [-0.5, 1], [0.5, 1]]) {
+          v3.set(lx, ly, 0).applyMatrix4(sp.mesh.matrixWorld).project(this.camera);
+          const sx = v3.x * 0.5 + 0.5, sy = 0.5 - v3.y * 0.5;
+          x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, sy); y1 = Math.max(y1, sy);
+        }
+        boxes.push([x0 - 0.06, y0 - 0.02, x1 + 0.06, y1 + 0.08]);
+      }
       for (let gy = 0.45; gy <= 0.97; gy += 0.04) for (let gx = 0.08; gx <= 0.93; gx += 0.05) {
         const u = gx * f.width, v = gy * f.height;
         const fz = floorDepthAt(u, v, k, c);
@@ -499,13 +512,8 @@ export class Stage {
         if (Math.abs(z - fz) > 0.07 * fz) continue;
         const hit = rayFloorHit(u, v, k, c);
         if (!hit) continue;
-        // keep clear of things already placed
-        let clear = true;
-        for (const sp of this.sprites.values()) {
-          const q = sp.placement.position, rad = sp.artifact.size.width * sp.placement.scale * 0.5 + 0.25;
-          if (Math.hypot(q[0] - hit[0], q[2] - hit[2]) < rad) { clear = false; break; }
-        }
-        if (!clear) continue;
+        // keep clear of things already placed (anything inside a cut-out's on-screen box would be hidden or overlap)
+        if (boxes.some((bx) => gx > bx[0] && gx < bx[2] && gy > bx[1] && gy < bx[3])) continue;
         const cost = Math.abs(gx - 0.5) + Math.abs(gy - 0.8) * 1.5;
         if (cost < bestCost) { bestCost = cost; best = hit; }
       }
