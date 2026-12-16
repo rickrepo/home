@@ -102,7 +102,7 @@ export function Home() {
                 </div>
               ))}
             </div>
-          ) : <div class="empty"><h2>Build a 3D model of a room</h2><p>Stand in the middle and turn slowly. The app shows where it still needs to look and stitches every view into a measured 3D model.</p></div>
+          ) : <div class="empty"><h2>Build a 3D model of a room</h2><p>Walk slowly around the room filming every surface. The video is tracked and fused on your phone into a measured 3D model you can walk through.</p></div>
         )}
       </main>
 
@@ -119,7 +119,7 @@ export function Home() {
             <div class="choice"><div><strong>Furniture</strong><span class="muted">Video or photo of a piece you like</span></div>
               <Btn icon={I.video} label="Camera" kind="primary" onClick={() => go({ name: 'capture', mode: 'item' })} />
               <Btn icon={I.image} label="File" onClick={() => itemIn.current?.click()} /></div>
-            <div class="choice"><div><strong>3D room scan</strong><span class="muted">Guided sweep → measured model</span></div>
+            <div class="choice"><div><strong>3D room scan</strong><span class="muted">Walk-through video → 3D model</span></div>
               <Btn icon={I.scan} label="Scan" kind="primary" onClick={() => go({ name: 'capture', mode: 'room' })} /></div>
           </div>
         </Sheet>

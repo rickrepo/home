@@ -150,3 +150,15 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .toast { position: fixed; left: 50%; bottom: calc(150px + var(--sab)); transform: translateX(-50%); z-index: 60; background: #f1f5f9; color: #0b0d10; padding: 10px 16px; border-radius: 12px; font-weight: 550; max-width: 88%; text-align: center; box-shadow: 0 8px 24px #000a; }
 .toast.error { background: #fecaca; }
 .privacy-note { margin: 14px 0 0; }
+
+/* walk-through scan */
+.walk-hud { position: absolute; top: calc(64px + env(safe-area-inset-top)); left: 12px; display: flex; gap: 10px; align-items: center; padding: 8px 12px 8px 8px; border-radius: 16px; background: rgba(8, 10, 14, .55); backdrop-filter: blur(8px); z-index: 3; }
+.walk-ring { width: 56px; height: 56px; }
+.walk-stats { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: #cbd5e1; min-width: 92px; }
+.walk-stats strong { font-size: 18px; color: #fff; font-variant-numeric: tabular-nums; }
+.walk-health { height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .18); overflow: hidden; }
+.walk-health i { display: block; height: 100%; transition: width .2s; }
+.walk-intro { position: absolute; left: 12px; right: 12px; top: calc(70px + env(safe-area-inset-top)); padding: 14px 16px; border-radius: 16px; background: rgba(8, 10, 14, .72); backdrop-filter: blur(10px); z-index: 3; max-width: 520px; margin: 0 auto; }
+.walk-intro h2 { margin: 0 0 6px; font-size: 18px; }
+.walk-intro ol { margin: 0 0 10px; padding-left: 20px; color: #cbd5e1; font-size: 14px; line-height: 1.45; }
+.tip.warn { background: rgba(250, 204, 21, .92); color: #1c1917; font-weight: 600; }

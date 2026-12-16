@@ -189,6 +189,6 @@ export interface RoomModel {
   createdAt: number;
   /** Walk-through scans (v2): the fused surface model, where each captured view stood, and how well the solve went. */
   model?: import('./walk').WalkModel;
-  views?: { frameId: string; pose: import('./walk').Pose }[];
+  views?: { frameId: string; pose: import('./walk').Pose; /** Small JPEG data URL. */ thumb?: string }[];
   quality?: { registered: number; total: number; reprojRms: number; depthRms: number; loopClosures: number; confidence: number; warnings: string[] };
 }
