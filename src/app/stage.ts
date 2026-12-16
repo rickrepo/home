@@ -10,7 +10,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Artifact, FloatImage, Placement, Scene, Variant, Vec3 } from '../core/types';
-import { camToWorld, unproject, worldFromCamRotation } from '../geometry';
+import { camToWorld, floorDepthAt, rayFloorHit, unproject, worldFromCamRotation } from '../geometry';
 import { decode, makeCanvas, meanLight } from './img';
 import { ensureMetric } from './pipeline';
 
@@ -402,6 +402,15 @@ export class Stage {
     // orbit around a point ~2.5 m in front of the camera on the floor-ish
     const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.photoPose.quaternion);
     this.controls.target.copy(this.photoPose.position).addScaledVector(fwd, 2.5);
+    // A photo only knows one side of the room: keep the 3D peek within the range that still looks right.
+    this.controls.minAzimuthAngle = -Infinity; this.controls.maxAzimuthAngle = Infinity;
+    this.controls.minPolarAngle = 0; this.controls.maxPolarAngle = Math.PI;
+    this.controls.update();
+    const az = this.controls.getAzimuthalAngle(), pol = this.controls.getPolarAngle();
+    this.controls.minAzimuthAngle = az - 0.6; this.controls.maxAzimuthAngle = az + 0.6;
+    this.controls.minPolarAngle = Math.max(0.15, pol - 0.5); this.controls.maxPolarAngle = Math.min(Math.PI / 2 + 0.1, pol + 0.25);
+    this.controls.minDistance = 0.8; this.controls.maxDistance = 6;
+    this.controls.rotateSpeed = 0.5;
   }
 
   /** Depth-displaced mesh of the photo; triangles across depth discontinuities are dropped. */
@@ -475,8 +484,33 @@ export class Stage {
     return [ray.origin.x + ray.direction.x * t, height, ray.origin.z + ray.direction.z * t];
   }
 
-  /** A sensible default spot for a new object: on the floor, lower-middle of the view. */
+  /** A sensible default spot for a new object: open, visible floor nearest the lower-middle of the view. */
   defaultSpot(): Vec3 {
+    const f = this.frame, d = this.depth;
+    if (f && d && f.calibration) {
+      const k = f.intrinsics, c = f.calibration;
+      let best: Vec3 | null = null, bestCost = Infinity;
+      for (let gy = 0.45; gy <= 0.97; gy += 0.04) for (let gx = 0.08; gx <= 0.93; gx += 0.05) {
+        const u = gx * f.width, v = gy * f.height;
+        const fz = floorDepthAt(u, v, k, c);
+        if (!isFinite(fz) || fz > 9) continue;
+        // is the floor actually what the photo shows here (nothing standing on it)?
+        const z = d.data[Math.min(d.height - 1, Math.floor(gy * d.height)) * d.width + Math.min(d.width - 1, Math.floor(gx * d.width))];
+        if (Math.abs(z - fz) > 0.07 * fz) continue;
+        const hit = rayFloorHit(u, v, k, c);
+        if (!hit) continue;
+        // keep clear of things already placed
+        let clear = true;
+        for (const sp of this.sprites.values()) {
+          const q = sp.placement.position, rad = sp.artifact.size.width * sp.placement.scale * 0.5 + 0.25;
+          if (Math.hypot(q[0] - hit[0], q[2] - hit[2]) < rad) { clear = false; break; }
+        }
+        if (!clear) continue;
+        const cost = Math.abs(gx - 0.5) + Math.abs(gy - 0.8) * 1.5;
+        if (cost < bestCost) { bestCost = cost; best = hit; }
+      }
+      if (best) return best;
+    }
     const r = this.canvas.getBoundingClientRect();
     for (const fy of [0.72, 0.82, 0.9, 0.97]) {
       const p = this.floorPoint(r.left + r.width / 2, r.top + r.height * fy);

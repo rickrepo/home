@@ -16,6 +16,7 @@ export function Device() {
   const [storage, setStorage] = useState('');
   useEffect(() => {
     void detectCapabilities().then(setCaps);
+    void ml().backend().then(setBackend).catch(() => {});
     void navigator.storage?.estimate?.().then((e) => setStorage(`${((e.usage ?? 0) / 1e6).toFixed(0)} MB used of ${((e.quota ?? 0) / 1e9).toFixed(1)} GB`));
   }, []);
   const yn = (b?: boolean) => (b ? 'Yes' : 'No');
@@ -27,9 +28,9 @@ export function Device() {
         <div class="list">
           <div class="cap-row"><span>Units</span>
             <div class="seg small"><button class={app.units === 'imperial' ? 'on' : ''} onClick={() => setUnits('imperial')}>ft / in</button><button class={app.units === 'metric' ? 'on' : ''} onClick={() => setUnits('metric')}>m / cm</button></div></div>
-          <div class="cap-row"><span>Fine-edge cut-outs<br /><small class="muted">Extra 115 MB model; slower, best on fabric, plants and thin legs</small></span>
+          <div class="cap-row"><span>Fine-edge cut-outs<br /><small class="muted">{backend && !backend.matteAvailable ? 'Not supported by this device\'s GPU — standard edge refinement is used' : 'Extra 115 MB model; slower, best on fabric, plants and thin legs'}</small></span>
             <div class="seg small"><button class={!app.hqMatte ? 'on' : ''} onClick={() => setHqMatte(false)}>Off</button><button class={app.hqMatte ? 'on' : ''} onClick={() => setHqMatte(true)}>On</button></div></div>
-          <Btn label="Download models now (for offline use)" onClick={() => withBusy('Preparing models', async () => { await ml().preload(app.hqMatte ? ['depth', 'segment', 'matte'] : ['depth', 'segment']); setBackend(await ml().backend()); toast('Models are ready and cached on this device'); })} />
+          <Btn label="Download models now (for offline use)" onClick={() => withBusy('Preparing models', async () => { const b = await ml().backend(); setBackend(b); await ml().preload(app.hqMatte && b.matteAvailable ? ['depth', 'segment', 'matte'] : ['depth', 'segment']); toast('Models are ready and cached on this device'); })} />
         </div>
         <h3>What this device gives the app</h3>
         {caps ? (

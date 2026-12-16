@@ -22,7 +22,8 @@ function onProgress(p: MlProgress) {
     const name = Object.entries(MODEL_NAMES).find(([k]) => p.model.toLowerCase().includes(k))?.[1] ?? 'model';
     const mb = (n: number) => (n / 1e6).toFixed(0);
     const b = getState().busy;
-    setBusy(`${b?.label.split(' · ')[0] ?? 'Preparing'} · downloading ${name} ${mb(p.loaded ?? 0)}/${mb(p.total)} MB (one time)`, (p.loaded ?? 0) / p.total);
+    if (!b) return; // background loads (e.g. the selection model) report through their own UI
+    setBusy(`${b.label.split(' · ')[0]} · downloading ${name} ${mb(p.loaded ?? 0)}/${mb(p.total)} MB (one time)`, (p.loaded ?? 0) / p.total);
   }
 }
 let mlc: MlClient | null = null;
@@ -101,7 +102,7 @@ export async function createScene(src: FrameSource, name: string): Promise<Scene
   const now = Date.now();
   return {
     id: uid(), name, frame, references: [], thumbnail, createdAt: now, updatedAt: now, activeVariant: 0,
-    variants: [{ id: uid(), name: 'Original', removals: [], placements: [] }],
+    variants: [{ id: uid(), name: 'Look 1', removals: [], placements: [] }],
   };
 }
 
@@ -115,9 +116,9 @@ export async function prepareSelection(frame: Frame): Promise<void> {
   await ml().segmentSetImage(await createImageBitmap(rt.bitmap));
   segFrameId = frame.id;
 }
-export async function selectAt(frame: Frame, points: SegPoint[]): Promise<GrayImage> {
+export async function selectAt(frame: Frame, points: SegPoint[], sizeStep = 0): Promise<GrayImage> {
   await prepareSelection(frame);
-  const { mask } = await ml().segmentPoints(points);
+  const { mask } = await ml().segmentPoints(points, undefined, sizeStep);
   return mask;
 }
 
@@ -155,7 +156,7 @@ export async function liftSelection(frame: Frame, mask: GrayImage, opts: { hq?: 
   const cc = cropBitmap(rt.bitmap, region);
   const crop = { width: region.width, height: region.height, data: cc.getContext('2d')!.getImageData(0, 0, region.width, region.height).data };
   let matte: GrayImage | undefined;
-  if (opts.hq) {
+  if (opts.hq && (await ml().backend()).matteAvailable) {
     try { matte = await ml().matte(await createImageBitmap(cc)); } catch (e) { console.warn('HQ matte unavailable, using standard refinement', e); }
   }
   const out = await algo.lift({ crop, coarse: cropMask(mask, region), matte, region, metric: rt.metric!, intrinsics: frame.intrinsics, calibration: frame.calibration! });

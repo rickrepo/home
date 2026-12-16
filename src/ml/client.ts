@@ -15,13 +15,18 @@
  *   `{ transfer: true }` to hand the buffer over without a copy (the caller's `data` is detached).
  * - Results (depth data, masks) are transferred from the worker; the caller owns them.
  *
- * All calls are queued in the worker and run strictly one at a time.
- * The worker is created lazily on first use.
+ * All calls are queued and run strictly one at a time. The worker is created lazily on first use.
+ *
+ * BACKEND FALLBACK
+ * If a WebGPU session fails to create or run (incl. a lost GPU device), the worker is replaced
+ * ONCE by a WASM-only worker, the failed call is retried there transparently, and `backend()`
+ * reports `{ device: 'wasm', note: 'WebGPU failed, fell back to WASM (CPU): ...' }` from then on.
+ * The cached SAM embedding survives the restart. `matte()` is excluded (it needs WebGPU).
  */
 import type { GrayImage, RawDepth, RgbaImage } from '../core/types';
 import type {
-  MlBackendInfo, MlImage, MlProgress, MlRequest, MlRequestEnvelope, MlResponse, MlResultMap,
-  MlWorkerOptions, SegBox, SegPoint, SegResult,
+  MlBackendInfo, MlImage, MlProgress, MlRequest, MlRequestEnvelope, MlResponse, MlRestartRequest,
+  MlRestore, MlResultMap, MlWorkerOptions, SegBox, SegPoint, SegResult,
 } from './protocol';
 import type { MlModelKey } from './models';
 
@@ -39,12 +44,19 @@ export interface MlImageOptions {
 }
 
 interface Pending { resolve: (v: any) => void; reject: (e: Error) => void }
+class RestartSignal extends Error {
+  constructor(message: string, readonly restart: MlRestartRequest) { super(message); }
+}
 
 export class MlClient {
   private worker: Worker | null = null;
   private pending = new Map<number, Pending>();
   private nextId = 1;
   private disposed = false;
+  /** Calls are posted to the worker one at a time, so a worker restart only ever affects one job. */
+  private chain: Promise<unknown> = Promise.resolve();
+  /** Set once WebGPU failed and the worker was replaced by a WASM-only one. */
+  private restore: MlRestore | null = null;
   private readonly opts: MlClientOptions;
 
   constructor(opts: MlClientOptions = {}) {
@@ -72,8 +84,9 @@ export class MlClient {
    * (sigmoid of bilinearly upsampled logits * 255, not thresholded).
    * Pass ALL points of the current selection each time (the decoder is stateless).
    */
-  segmentPoints(points: SegPoint[], box?: SegBox): Promise<SegResult> {
-    return this.call({ op: 'segPoints', points, box });
+  segmentPoints(points: SegPoint[], box?: SegBox, sizeStep = 0): Promise<SegResult> {
+    // sizeStep: 0 = automatic choice; +1 / -1 = the next larger / smaller of SAM's three candidate masks.
+    return this.call({ op: 'segPoints', points, box, sizeStep });
   }
 
   /** Optional high-quality matte (BiRefNet-lite) of the salient object in an image crop; alpha at input resolution. Loaded lazily only when called. */
@@ -128,7 +141,7 @@ export class MlClient {
       if (!p) return;
       this.pending.delete(m.id);
       if (m.type === 'result') p.resolve(m.result);
-      else p.reject(new Error(m.message));
+      else p.reject(m.restart ? new RestartSignal(m.message, m.restart) : new Error(m.message));
     };
     w.onerror = (ev) => {
       // Script failed to load or an uncaught error escaped the job queue: the worker is unusable.
@@ -139,14 +152,47 @@ export class MlClient {
     };
     w.onmessageerror = () => this.failAll(new Error('ML worker message could not be deserialised'));
     this.worker = w;
-    const init: MlRequestEnvelope = { id: 0, req: { op: 'init', options: this.opts.worker ?? {} } };
-    w.postMessage(init);
+    const init: MlRequestEnvelope = {
+      id: 0, req: { op: 'init', options: this.opts.worker ?? {}, restore: this.restore ?? undefined },
+    };
+    const seg = this.restore?.seg;
+    w.postMessage(init, seg ? [seg.embeddings.data.buffer, seg.positional.data.buffer] : []);
+    if (this.restore) this.restore = { reason: this.restore.reason }; // the embedding now lives in the worker
     return w;
   }
 
+  /**
+   * Queues a request. If the worker reports that WebGPU failed, it is replaced by a WASM-only
+   * worker (once) and the request is retried there with the image the old worker handed back.
+   */
   private call<K extends MlRequest['op']>(
     req: Extract<MlRequest, { op: K }>, transfer: Transferable[] = [],
   ): Promise<MlResultMap[K]> {
+    const run = async (): Promise<MlResultMap[K]> => {
+      try {
+        return await this.post<MlResultMap[K]>(req, transfer);
+      } catch (e) {
+        if (!(e instanceof RestartSignal) || this.restore || this.disposed) {
+          throw e instanceof RestartSignal ? new Error(e.message) : e;
+        }
+        const { reason, image, seg } = e.restart;
+        console.warn(`[ml] WebGPU failed (${reason}); restarting the ML worker on WASM`);
+        this.restore = { reason, seg };
+        this.worker?.terminate();
+        this.worker = null;
+        const retry = image ? { ...req, image } : req;
+        const t: Transferable[] = !image ? []
+          : typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap ? [image]
+          : [(image as RgbaImage).data.buffer as ArrayBuffer];
+        return await this.post<MlResultMap[K]>(retry as MlRequest, t);
+      }
+    };
+    const p = this.chain.then(run, run);
+    this.chain = p.catch(() => undefined);
+    return p;
+  }
+
+  private post<T>(req: MlRequest, transfer: Transferable[]): Promise<T> {
     return new Promise((resolve, reject) => {
       let w: Worker;
       try { w = this.ensureWorker(); } catch (e) { reject(e as Error); return; }

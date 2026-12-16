@@ -15,6 +15,11 @@ const proc = (globalThis as any).process;
 const DIR: string | undefined = proc?.env?.RESTAGE_REAL_DIR;
 const fs = DIR ? proc.getBuiltinModule('node:fs') : null;
 
+function colHas(m: GrayImage, x: number, y0: number, y1: number): boolean {
+  for (let y = y0; y <= y1; y++) if (m.data[y * m.width + x]) return true;
+  return false;
+}
+
 function time<T>(label: string, fn: () => T, log: string[]): T {
   const t0 = performance.now();
   const r = fn();
@@ -53,7 +58,21 @@ describe.skipIf(!DIR)('real image', () => {
       // removal: mask = refined alpha (anything not fully transparent), slightly grown for shadows/fringe
       const rm: GrayImage = { width: m.width, height: m.height, data: new Uint8Array(alphaFull.data.length) };
       for (let i = 0; i < rm.data.length; i++) rm.data[i] = alphaFull.data[i] > 8 ? 255 : 0;
-      const rmask = dilate(rm, 3);
+      // + contact shadow: extend the mask a little downward (what an app would do for floor-standing objects)
+      const grown = dilate(rm, 3);
+      const rmask: GrayImage = { width: m.width, height: m.height, data: new Uint8Array(grown.data) };
+      const SH = Math.round(lifted.rect.height * 0.08);
+      for (let y = m.height - 1; y >= SH; y--) {
+        for (let x = 0; x < m.width; x++) {
+          if (grown.data[(y - SH) * m.width + x]) rmask.data[y * m.width + x] = 255;
+        }
+      }
+      for (let y = 1; y < m.height; y++) {
+        for (let x = 0; x < m.width; x++) {
+          // fill the vertical gap between the object and its shifted copy
+          if (!rmask.data[y * m.width + x] && rmask.data[(y - 1) * m.width + x] && y - SH >= 0 && colHas(grown, x, y - SH, y)) rmask.data[y * m.width + x] = 255;
+        }
+      }
       inpaint(rgba, rmask);
       const filled = time(`${name} inpaint full image`, () => inpaint(rgba, rmask), log);
       const b = maskBounds(rmask)!;

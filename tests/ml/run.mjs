@@ -99,6 +99,24 @@ try {
   check(/device/.test(errs.aliveAfter), 'worker alive after failed jobs');
   check(/disposed/.test(errs.disposed) && /disposed/.test(errs.afterDispose), 'dispose rejects pending + later calls');
 
+  if (flag('--restart-test')) {
+    // WebGPU embedding -> WebGPU failure in a depth job -> worker restarts on WASM -> the cached
+    // embedding must still decode. (Use with --webgpu --query "debugFail=destroy-device&debugFailOn=depth")
+    const s = await call('segSet', ['room1.jpg']);
+    console.log(`segSet room1 (webgpu): ${s.ms.toFixed(0)} ms`);
+    console.log('backend before:', JSON.stringify(await call('backend')));
+    const d = await call('depth', ['room1.jpg']);
+    console.log(`depth after forced failure: ${d.ms.toFixed(0)} ms ${d.width}x${d.height} -> ${save('depth-room1', d.png)}`);
+    const b = await call('backend');
+    console.log('backend after:', JSON.stringify(b));
+    check(b.device === 'wasm' && /fell back/.test(b.note || ''), 'WebGPU failure -> worker restarted on WASM, reported in note');
+    check(d.finite && d.bottomMean > d.upperMean * 1.5, 'the failed depth job was retried transparently and is sane');
+    const tap = { x: 885, y: 765, label: 1 };
+    const m = await call('segPoints', [[tap], undefined, [[tap.x, tap.y], [5, 5]]]);
+    console.log(`tap after restart: ${m.ms.toFixed(0)} ms area ${m.area.toFixed(4)} bbox ${m.bbox} -> ${save('seg-ottoman', m.png)}`);
+    check(m.probes[0] > 200 && m.area > 0.008 && m.area < 0.035, 'SAM embedding survived the restart');
+    throw new Error('restart-test done');
+  }
   const only = opt('--only', '');
   const m1 = { bbox: [703, 538, 1040, 868] };
   /* ---------------- depth ---------------- */
@@ -175,6 +193,15 @@ try {
   }
   /* ---------------- matte ---------------- */
   if (!flag('--no-matte') && (!only || only === 'matte')) {
+    const matteRuns = backend.matteAvailable || params.has('matte');
+    if (!matteRuns) {
+      const t0 = Date.now();
+      const err = await call('matte', ['room1.jpg', { x: 600, y: 500, width: 500, height: 400 }]).then(() => 'NO ERROR', (e) => e.message);
+      const ps = await call('progress');
+      console.log(`matte unavailable: "${err.split('\n')[0]}" (${Date.now() - t0} ms)`);
+      check(/needs WebGPU|not supported by this GPU/.test(err) && !ps.some((p) => p.model === 'matte'), 'matte on an unsupported device rejects immediately with a clear message, downloads nothing');
+      check((await call('backend')).device === backend.device, 'worker alive (same backend) after matte rejection');
+    } else {
     const crop = { x: Math.max(0, m1.bbox[0] - 60), y: Math.max(0, m1.bbox[1] - 60), width: m1.bbox[2] - m1.bbox[0] + 120, height: m1.bbox[3] - m1.bbox[1] + 120 };
     crop.width = Math.min(crop.width, 1500 - crop.x); crop.height = Math.min(crop.height, 1000 - crop.y);
     const mt = await call('matte', ['room1.jpg', crop]);
@@ -189,11 +216,12 @@ try {
     const chairCrop = { x: 150, y: 300, width: 560, height: 560 };
     const mt3 = await call('matte', ['room1.jpg', chairCrop]);
     console.log(`matte chair crop ${mt3.ms.toFixed(0)} ms area ${mt3.area.toFixed(3)} -> ${save('matte-chair', mt3.png)}`);
+    }
   }
 
   const after = await call('backend');
   console.log('backend after run:', JSON.stringify(after));
-  if (params.has('debugFail')) check(after.device === 'wasm' && /fell back/.test(after.note || ''), 'simulated WebGPU failure -> automatic WASM fallback reported in note');
+  if (params.has('debugFail')) check(after.device === 'wasm' && /fell back/.test(after.note || ''), 'WebGPU failure -> automatic WASM fallback reported in note');
 
   /* ---------------- network ---------------- */
   const hosts = {};
@@ -206,8 +234,10 @@ try {
   const models = [...new Set(requests)].filter((u) => /\.onnx/.test(u)).map((u) => u.replace(/\?.*/, ''));
   console.log('model files:\n  ' + models.join('\n  '));
 } catch (e) {
-  console.error('ERROR', e);
-  failures.push(String(e));
+  if (e.message !== 'restart-test done') {
+    console.error('ERROR', e);
+    failures.push(String(e));
+  }
 } finally {
   await browser?.close();
   stop();

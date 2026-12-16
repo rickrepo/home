@@ -57,6 +57,12 @@ export interface MlModelsConfig {
      *   { id: 'onnx-community/ISNet-ONNX', dtype: 'q8', output: 'probability' }   // 44 MB, AGPL-3.0 (!)
      * Check the licence of whatever you put here; that is why none is enabled by default.
      */
+    /**
+     * The WebGPU graph needs this many storage buffers in one shader stage; ONNX Runtime fails with
+     * "Too many storage buffers in shader" on adapters whose maxStorageBuffersPerShaderStage is
+     * lower (observed: 11 needed, SwiftShader offers 10). Checked before anything is downloaded.
+     */
+    minStorageBuffers: number;
     wasmFallback: { id: string; dtype: MlDtype; output: 'logits' | 'probability' } | null;
     /** Dispose the (large) matte session after this many ms without use. 0 = right after each call, Infinity = never. */
     idleUnloadMs: number;
@@ -78,8 +84,8 @@ export const ML_MODELS: MlModelsConfig = {
     encoderDtype: { webgpuF16: 'fp16', webgpu: 'fp32', wasm: 'q8' },
     // decoder: fp32 16.5 MB | q8 4.9 MB
     decoderDtype: 'fp32',
-    maxSingleTapArea: 0.6,
-    singleTapScoreMargin: 0.05,
+    maxSingleTapArea: 0.3,
+    singleTapScoreMargin: 0.12,
     multiPromptScoreMargin: 0.15,
   },
   matte: {
@@ -88,6 +94,7 @@ export const ML_MODELS: MlModelsConfig = {
     // (the wasm entry is only used if you force it; see wasmFallback)
     dtype: { webgpuF16: 'fp16', webgpu: 'fp32', wasm: 'fp32' },
     output: 'logits',
+    minStorageBuffers: 11,
     wasmFallback: null,
     idleUnloadMs: 30_000,
   },

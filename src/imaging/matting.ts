@@ -54,8 +54,10 @@ export function refineAlpha(rgba: RgbaImage, coarse: GrayImage, opts?: RefineAlp
   if (area === 0) return { width: W, height: H, data: out };
   if (area === N) return { width: W, height: H, data: out.fill(255) };
 
-  let band = opts?.band ?? Math.round(Math.sqrt(area) * 0.06);
-  if (opts?.band === undefined) band = Math.min(40, Math.max(6, band));
+  // default band: grows with the object, and is never narrower than what a mask upsampled from a
+  // ~256 px network output can be off by (about one low-res pixel on either side)
+  let band = opts?.band ?? Math.round(Math.max(Math.sqrt(area) * 0.06, (2.5 * Math.max(W, H)) / 256));
+  if (opts?.band === undefined) band = Math.min(40, Math.max(8, band));
   const r = Math.max(1, band / 2);
   const iterations = Math.max(1, Math.round(opts?.iterations ?? 3));
   const Rb = Math.max(2, Math.round(r * 1.5)); // local colour-model radius (box applied twice)

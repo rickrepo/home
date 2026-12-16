@@ -287,6 +287,8 @@ export function SceneEditor({ id }: { id: string }) {
                 <button class={!addNeg ? 'on' : ''} onClick={() => setAddNeg(false)}>＋ Add</button>
                 <button class={addNeg ? 'on' : ''} onClick={() => setAddNeg(true)}>− Cut</button>
               </div>
+              <Btn label="Less" small title="Select a smaller part" disabled={!picker.mask} onClick={() => picker.resize(-1)} />
+              <Btn label="More" small title="Select the whole object / group" disabled={!picker.mask} onClick={() => picker.resize(1)} />
               <Btn icon={I.undo} small title="Undo tap" onClick={picker.undo} />
               <Btn icon={I.move} label="Move" small kind="primary" disabled={!picker.mask} title="Lift it out so you can drag it around" onClick={() => doLift(true, true)} />
               <Btn icon={I.swap} label="Replace" small disabled={!picker.mask} title="Remove it and put a library item in its place" onClick={() => doRemove(true)} />

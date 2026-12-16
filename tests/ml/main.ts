@@ -16,7 +16,9 @@ function makeClient() {
     worker: {
       forceDevice: (q.get('device') as any) || undefined,
       matteWasmFallback: q.get('matteFallback') ? JSON.parse(q.get('matteFallback')!) : undefined,
-      debugFailWebGpuOnce: q.has('debugFail'),
+      debugFailWebGpu: (q.get('debugFail') as any) || undefined,
+      debugFailOn: (q.get('debugFailOn') as any) || undefined,
+      forceRuntime: (q.get('runtime') as any) || undefined,
       wasmThreads: q.get('threads') ? Number(q.get('threads')) : undefined,
       dtype: {
         depth: (q.get('depth') as any) || undefined,

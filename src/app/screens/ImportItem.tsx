@@ -120,6 +120,8 @@ export function ImportItem({ source, kind, upCam }: { source: Blob; kind: 'video
                 <button class={!addNeg ? 'on' : ''} onClick={() => setAddNeg(false)}>＋ Add</button>
                 <button class={addNeg ? 'on' : ''} onClick={() => setAddNeg(true)}>− Cut</button>
               </div>
+              <Btn label="Less" small title="Select a smaller part" disabled={!picker.mask} onClick={() => picker.resize(-1)} />
+              <Btn label="More" small title="Select the whole object / group" disabled={!picker.mask} onClick={() => picker.resize(1)} />
               <Btn icon={I.undo} small title="Undo tap" onClick={picker.undo} disabled={!picker.points.length} />
               <Btn icon={I.wand} label="Lift it out" kind="primary" small disabled={!picker.mask} onClick={lift} />
             </div>

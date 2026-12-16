@@ -26,8 +26,8 @@ import type { GrayImage, RawDepth } from '../core/types';
 import { ML_MODELS, type DtypeByBackend, type MlDtype, type MlModelKey } from './models';
 import { candidateStats, clipAlphaToBox, fitSize, selectCandidate, upsampleLogitsToAlpha } from './imageops';
 import type {
-  MlBackendInfo, MlImage, MlProgress, MlRequest, MlRequestEnvelope, MlResponse, MlWorkerOptions,
-  SegBox, SegPoint, SegResult,
+  MlBackendInfo, MlImage, MlProgress, MlRequest, MlRequestEnvelope, MlResponse, MlRestartRequest,
+  MlRestore, MlWorkerOptions, SegBox, SegPoint, SegResult, SegSnapshot,
 } from './protocol';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -45,12 +45,18 @@ const post = (msg: MlResponse, transfer: Transferable[] = []) => self.postMessag
 let options: MlWorkerOptions = {};
 let backendInfo: MlBackendInfo | null = null;
 let backendPromise: Promise<MlBackendInfo> | null = null;
-let fellBack = false;
+/** Set when this worker replaces one whose WebGPU backend failed. */
+let restore: MlRestore | null = null;
+/** maxStorageBuffersPerShaderStage of the WebGPU adapter (0 = no adapter). */
+let gpuStorageBuffers = 0;
 
-function configureOrtRuntime(hasWebGpu: boolean) {
+/** Thrown when WebGPU failed: the client replaces this worker with a WASM-only one and retries. */
+class WebGpuFailure extends Error {}
+
+function configureOrtRuntime(asyncify: boolean) {
   const wasm = (env.backends.onnx as any).wasm;
   const abs = (u: string) => new URL(u, self.location.href).href;
-  wasm.wasmPaths = hasWebGpu
+  wasm.wasmPaths = asyncify
     ? { mjs: abs(ortAsyncifyMjs), wasm: abs(ortAsyncifyWasm) }
     : { mjs: abs(ortPlainMjs), wasm: abs(ortPlainWasm) };
   wasm.proxy = false; // we already are in a worker
@@ -61,25 +67,32 @@ function configureOrtRuntime(hasWebGpu: boolean) {
 
 async function detectBackend(): Promise<MlBackendInfo> {
   let info: MlBackendInfo = { device: 'wasm', fp16: false };
+  let adapter: GPUAdapter | null = null;
+  let why = '';
   const gpu = (navigator as any).gpu as GPU | undefined;
-  if (options.forceDevice === 'wasm') {
-    info.note = 'WASM forced by options';
-  } else if (!gpu) {
-    info.note = 'WebGPU not available in this browser; using WASM (CPU)';
+  if (!gpu) {
+    why = 'WebGPU not available in this browser; using WASM (CPU)';
   } else {
     try {
-      const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (adapter) info = { device: 'webgpu', fp16: adapter.features.has('shader-f16') };
-      else info.note = 'No WebGPU adapter; using WASM (CPU)';
+      adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) why = 'No WebGPU adapter; using WASM (CPU)';
+      else gpuStorageBuffers = adapter.limits?.maxStorageBuffersPerShaderStage ?? 0;
     } catch (e) {
-      info.note = `WebGPU adapter request failed (${errText(e)}); using WASM (CPU)`;
+      why = `WebGPU adapter request failed (${errText(e)}); using WASM (CPU)`;
     }
   }
-  // The runtime flavour is fixed once ORT initialises, so pick asyncify whenever WebGPU may be used.
-  configureOrtRuntime(info.device === 'webgpu');
+  if (restore) info.note = `WebGPU failed, fell back to WASM (CPU): ${restore.reason}`.slice(0, 300);
+  else if (options.forceDevice === 'wasm') info.note = 'WASM forced by options';
+  else if (adapter) info = { device: 'webgpu', fp16: adapter.features.has('shader-f16') };
+  else info.note = why;
+  // The ORT runtime flavour is fixed once it initialises. Use the asyncify build whenever the
+  // browser has WebGPU (also after a fallback, so a restarted worker needs no new download) and
+  // the half-size plain build on browsers without WebGPU.
+  configureOrtRuntime(options.forceRuntime ? options.forceRuntime === 'asyncify' : !!adapter);
   if (info.device === 'wasm' && !self.crossOriginIsolated) {
     info.note = `${info.note ? info.note + '; ' : ''}single-threaded (page is not cross-origin isolated)`;
   }
+  try { matteSpec(info); info.matteAvailable = true; } catch { info.matteAvailable = false; }
   backendInfo = info;
   return info;
 }
@@ -115,6 +128,8 @@ function progressReporter(model: MlModelKey) {
     if (now - last < 80 && loaded < total) return;
     last = now;
     post({ type: 'progress', progress: { stage: 'download', model, loaded, total } });
+    // all bytes are in: what follows is session creation (can take seconds)
+    if (total > 0 && loaded >= total) post({ type: 'progress', progress: { stage: 'init', model } });
   };
 }
 const stage = (s: MlProgress['stage'], model: MlModelKey) =>
@@ -157,7 +172,6 @@ async function loadModel(key: MlModelKey): Promise<Loaded> {
       id = m.id;
       model = await AutoModel.from_pretrained(id, { device: b.device, dtype: m.dtype, progress_callback } as any);
     }
-    stage('init', key);
     const processor: any = await AutoProcessor.from_pretrained(id, {} as any);
     if (key === 'depth') {
       // We resize to the network resolution ourselves (see runDepth); the processor keeps doing
@@ -175,6 +189,12 @@ async function loadModel(key: MlModelKey): Promise<Loaded> {
 function matteSpec(b: MlBackendInfo): { id: string; dtype: MlDtype; output: 'logits' | 'probability' } {
   const cfg = ML_MODELS.matte;
   if (b.device === 'webgpu') {
+    if (gpuStorageBuffers < cfg.minStorageBuffers && !options.dtype?.matte) {
+      throw new Error(
+        `the HQ matte model is not supported by this GPU (needs ${cfg.minStorageBuffers} storage buffers per ` +
+        `shader stage, the adapter offers ${gpuStorageBuffers}). Use the segmentation mask instead.`,
+      );
+    }
     return { id: cfg.id, dtype: options.dtype?.matte ?? pickDtype(cfg.dtype, b), output: cfg.output };
   }
   const fb = options.matteWasmFallback ?? cfg.wasmFallback;
@@ -193,39 +213,32 @@ async function unloadModel(key: MlModelKey) {
   try { await (await p).model.dispose(); } catch { /* already gone */ }
 }
 
-async function switchToWasm(reason: string) {
-  fellBack = true;
-  for (const k of Object.keys(loaded) as MlModelKey[]) await unloadModel(k);
-  backendInfo = {
-    device: 'wasm', fp16: false,
-    note: `WebGPU failed, fell back to WASM (CPU): ${reason}`.slice(0, 400),
-  };
-  backendPromise = Promise.resolve(backendInfo);
-}
+let debugFailed = false;
 
 /**
- * Runs a GPU-capable job. On failure the model is dropped (a failed session may be unusable);
- * if we were on WebGPU we switch everything to WASM once and retry.
+ * Runs a job that may execute on the GPU. On failure the model is dropped (a failed session may
+ * be unusable). If we were on WebGPU, the failure is reported as `WebGpuFailure`: the client then
+ * replaces this worker by a WASM-only one and retries the job there. (Falling back inside the
+ * same worker is not reliable: once the GPU device is lost, ONNX Runtime's WebGPU build fails even
+ * for CPU sessions, and a fresh worker also gives the GPU / WASM memory back.)
  */
 async function guarded<T>(key: MlModelKey, fn: () => Promise<T>, allowFallback = true): Promise<T> {
   try {
-    if (options.debugFailWebGpuOnce && allowFallback && !fellBack && (await getBackend()).device === 'webgpu') {
+    if (options.debugFailWebGpu && allowFallback && !debugFailed && (!options.debugFailOn || options.debugFailOn === key) && (await getBackend()).device === 'webgpu') {
+      debugFailed = true;
       await loadModel(key);
-      throw new Error('simulated WebGPU failure (debugFailWebGpuOnce)');
+      if (options.debugFailWebGpu === 'throw') throw new Error('simulated WebGPU failure');
+      const device: GPUDevice = await (env.backends.onnx as any).webgpu.device;
+      device.destroy();
+      console.debug('[ml] debug: destroyed the GPUDevice');
     }
     return await fn();
   } catch (e) {
     await unloadModel(key);
     const b = await getBackend();
-    if (allowFallback && b.device === 'webgpu' && !fellBack && options.forceDevice !== 'webgpu') {
-      console.warn('[ml] WebGPU job failed, retrying on WASM:', e);
-      await switchToWasm(errText(e));
-      try {
-        return await fn();
-      } catch (e2) {
-        await unloadModel(key);
-        throw e2;
-      }
+    if (allowFallback && b.device === 'webgpu' && options.forceDevice !== 'webgpu') {
+      console.warn('[ml] WebGPU job failed; requesting a WASM restart:', e);
+      throw new WebGpuFailure(errText(e));
     }
     throw e;
   }
@@ -348,6 +361,30 @@ interface SegState {
 let seg: SegState | null = null;
 let segCounter = 0;
 
+function snapshotSeg(): SegSnapshot | undefined {
+  if (!seg) return undefined;
+  try {
+    const t = (x: any) => ({ data: Float32Array.from(x.data as Float32Array), dims: [...x.dims] as number[] });
+    const { key, width, height, netW, netH, pad } = seg;
+    return {
+      key, width, height, netW, netH, pad,
+      embeddings: t(seg.image_embeddings), positional: t(seg.image_positional_embeddings),
+    };
+  } catch {
+    return undefined; // tensors still on a dead GPU: the caller has to call segmentSetImage again
+  }
+}
+
+function restoreSeg(s: SegSnapshot) {
+  const { key, width, height, netW, netH, pad } = s;
+  seg = {
+    key, width, height, netW, netH, pad,
+    image_embeddings: new Tensor('float32', s.embeddings.data, s.embeddings.dims),
+    image_positional_embeddings: new Tensor('float32', s.positional.data, s.positional.dims),
+  };
+  segCounter = Number(key.split('-')[1]) || 0;
+}
+
 function clearSeg() {
   if (seg) disposeTensors(seg.image_embeddings, seg.image_positional_embeddings);
   seg = null;
@@ -384,7 +421,7 @@ async function runSegSetImage(image: MlImage): Promise<string> {
   });
 }
 
-async function runSegPoints(points: SegPoint[], box?: SegBox): Promise<SegResult> {
+async function runSegPoints(points: SegPoint[], box?: SegBox, sizeStep = 0): Promise<SegResult> {
   if (!seg) throw new Error('segmentPoints: call segmentSetImage first');
   if (!points?.length && !box) throw new Error('segmentPoints: need at least one point or a box');
   const st = seg;
@@ -425,13 +462,32 @@ async function runSegPoints(points: SegPoint[], box?: SegBox): Promise<SegResult
     prompt.map((p) => ({ x: p.x / cell, y: p.y / cell, label: p.label as 0 | 1 })),
   );
   const t1 = performance.now();
-  const candidate = selectCandidate(stats, {
+  let candidate = selectCandidate(stats, {
     singlePositiveTap: !box && points.length === 1 && points[0].label === 1,
     maxSingleTapArea: ML_MODELS.segment.maxSingleTapArea,
     singleTapScoreMargin: ML_MODELS.segment.singleTapScoreMargin,
     multiPromptScoreMargin: ML_MODELS.segment.multiPromptScoreMargin,
     box: box && [box.x * sx / cell, box.y * sy / cell, (box.x + box.width) * sx / cell, (box.y + box.height) * sy / cell],
   });
+  if (!box && points.length === 1 && points[0].label === 1) {
+    // Single tap on furniture: SAM scores parts (a cushion, a table top) highest. Start from the best-scoring
+    // candidate and grow to a larger one while it is still a confident mask and not a jump to a whole group.
+    const ok = stats.map((s, i) => ({ i, area: s.area, score: scores[i] })).filter((c) => c.area > 0 && c.area <= ML_MODELS.segment.maxSingleTapArea);
+    if (ok.length) {
+      let cur = ok.reduce((a, b) => (b.score > a.score ? b : a));
+      for (const c of ok.filter((c) => c.area > cur.area).sort((a, b) => a.area - b.area)) {
+        if (c.score >= 0.77 && c.area <= cur.area * 2.2) cur = c;
+        else break;
+      }
+      candidate = cur.i;
+    }
+  }
+  if (sizeStep) {
+    // user asked for a bigger / smaller selection: walk SAM's candidates in area order
+    const order = stats.map((s, i) => ({ i, area: s.area })).filter((c) => c.area > 0).sort((a, b) => a.area - b.area);
+    const at = order.findIndex((c) => c.i === candidate);
+    if (at >= 0) candidate = order[Math.min(order.length - 1, Math.max(0, at + sizeStep))].i;
+  }
   const data = upsampleLogitsToAlpha(logits, lw, lh, validW, validH, st.width, st.height, candidate * lw * lh);
   if (box) clipAlphaToBox(data, st.width, st.height, box, Math.max(2, Math.max(st.width, st.height) / 256));
   disposeTensors(out.pred_masks, out.iou_scores, inputs.input_points, inputs.input_labels);
@@ -504,31 +560,42 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
   return p;
 }
 
+/** Runs an image job and closes the input afterwards, unless it must be handed back for a retry. */
+async function withImage<T>(image: MlImage, fn: (image: MlImage) => Promise<T>): Promise<T> {
+  let keep = false;
+  try {
+    return await fn(image);
+  } catch (e) {
+    keep = e instanceof WebGpuFailure;
+    throw e;
+  } finally {
+    if (!keep) release(image);
+  }
+}
+
 async function handle(req: MlRequest): Promise<{ result: unknown; transfer?: Transferable[] }> {
   switch (req.op) {
     case 'init':
       options = req.options ?? {};
+      restore = req.restore ?? null;
+      if (restore?.seg) restoreSeg(restore.seg);
       return { result: null };
     case 'backend':
       return { result: await getBackend() };
     case 'depth': {
-      try {
-        const r = await runDepth(req.image);
-        return { result: r, transfer: [r.data.buffer] };
-      } finally { release(req.image); }
+      const r = await withImage(req.image, runDepth);
+      return { result: r, transfer: [r.data.buffer] };
     }
     case 'segSetImage': {
-      try { return { result: await runSegSetImage(req.image) }; } finally { release(req.image); }
+      return { result: await withImage(req.image, runSegSetImage) };
     }
     case 'segPoints': {
-      const r = await runSegPoints(req.points, req.box);
+      const r = await runSegPoints(req.points, req.box, req.sizeStep);
       return { result: r, transfer: [r.mask.data.buffer] };
     }
     case 'matte': {
-      try {
-        const r = await runMatte(req.image);
-        return { result: r, transfer: [r.data.buffer] };
-      } finally { release(req.image); }
+      const r = await withImage(req.image, runMatte);
+      return { result: r, transfer: [r.data.buffer] };
     }
     case 'preload':
       for (const k of req.which) {
@@ -550,6 +617,17 @@ self.onmessage = (ev: MessageEvent<MlRequestEnvelope>) => {
   const { id, req } = ev.data;
   enqueue(() => handle(req)).then(
     ({ result, transfer }) => post({ type: 'result', id, result }, transfer ?? []),
-    (e) => post({ type: 'error', id, message: `ml ${req.op} failed: ${errText(e)}` }),
+    (e) => {
+      const message = `ml ${req.op} failed: ${errText(e)}`;
+      if (!(e instanceof WebGpuFailure)) { post({ type: 'error', id, message }); return; }
+      const restart: MlRestartRequest = { reason: errText(e), seg: snapshotSeg() };
+      const transfer: Transferable[] = [];
+      if ('image' in req) {
+        restart.image = req.image;
+        transfer.push(isBitmap(req.image) ? req.image : (req.image.data.buffer as ArrayBuffer));
+      }
+      if (restart.seg) transfer.push(restart.seg.embeddings.data.buffer, restart.seg.positional.data.buffer);
+      post({ type: 'error', id, message, restart }, transfer);
+    },
   );
 };

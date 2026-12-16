@@ -99,6 +99,8 @@ export interface Picker {
   tap: (u: number, v: number, label?: 0 | 1) => void;
   undo: () => void;
   reset: () => void;
+  /** Step to the next larger (+1) / smaller (-1) interpretation of the taps (part ↔ whole object ↔ group). */
+  resize: (dir: 1 | -1) => void;
 }
 
 /** SAM-backed object selection on a frame: first tap picks, more taps add (+) or carve away (−). */
@@ -108,21 +110,23 @@ export function usePicker(frame: Frame | null, enabled: boolean): Picker {
   const [ready, setReady] = useState(false);
   const [working, setWorking] = useState(false);
   const gen = useRef(0);
+  const size = useRef(0);
 
   useEffect(() => {
-    setMask(null); setPoints([]); setReady(false);
+    setMask(null); setPoints([]); setReady(false); size.current = 0;
     if (!frame || !enabled) return;
     let live = true;
     prepareSelection(frame).then(() => live && setReady(true)).catch((e) => { console.error(e); live && toast(`Selection model failed: ${e.message ?? e}`, 'error'); });
     return () => { live = false; };
   }, [frame?.id, enabled]);
 
-  const run = (pts: SegPoint[]) => {
+  const run = (pts: SegPoint[], step = 0) => {
+    size.current = step;
     setPoints(pts);
     const g = ++gen.current;
     if (!frame || !pts.length) { setMask(null); setWorking(false); return; }
     setWorking(true);
-    selectAt(frame, pts)
+    selectAt(frame, pts, step)
       .then((m) => { if (g === gen.current) setMask(m); })
       .catch((e) => toast(`Selection failed: ${e.message ?? e}`, 'error'))
       .finally(() => g === gen.current && setWorking(false));
@@ -132,6 +136,7 @@ export function usePicker(frame: Frame | null, enabled: boolean): Picker {
     tap: (u, v, label = 1) => run([...points, { x: u, y: v, label }]),
     undo: () => run(points.slice(0, -1)),
     reset: () => run([]),
+    resize: (dir) => points.length && run(points, Math.max(-2, Math.min(2, size.current + dir))),
   };
 }
 

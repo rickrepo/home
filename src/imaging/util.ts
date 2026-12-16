@@ -181,6 +181,14 @@ export function pushPull(chans: Float32Array[], weight: Float32Array, w: number,
       }
     }
   }
+  let anyKnown = false;
+  for (let i = 0; i < N; i++) {
+    if (cw[i] > 0) {
+      anyKnown = true;
+      break;
+    }
+  }
+  if (!anyKnown) return; // nothing known anywhere: leave the data untouched
   pushPull(cc, cw, W, H, relax);
   // pull: bilinear upsample of the coarse level into low-confidence pixels
   for (let y = 0; y < h; y++) {
@@ -204,17 +212,14 @@ export function pushPull(chans: Float32Array[], weight: Float32Array, w: number,
       const b = Y0 * W + X1;
       const c2 = Y1 * W + X0;
       const d = Y1 * W + X1;
-      // weight coarse samples by their own confidence so empty coarse cells don't pull to 0
-      const wa = (1 - tx) * (1 - ty) * cw[a];
-      const wb = tx * (1 - ty) * cw[b];
-      const wc = (1 - tx) * ty * cw[c2];
-      const wd = tx * ty * cw[d];
-      const sw = wa + wb + wc + wd;
-      if (sw <= 1e-8) continue;
-      const inv = 1 / sw;
+      // after the recursive call every coarse cell holds a valid value
+      const wa = (1 - tx) * (1 - ty);
+      const wb = tx * (1 - ty);
+      const wc = (1 - tx) * ty;
+      const wd = tx * ty;
       for (let c = 0; c < nc; c++) {
         const cch = cc[c];
-        const up = (cch[a] * wa + cch[b] * wb + cch[c2] * wc + cch[d] * wd) * inv;
+        const up = cch[a] * wa + cch[b] * wb + cch[c2] * wc + cch[d] * wd;
         chans[c][i] = chans[c][i] * wt + up * (1 - wt);
       }
     }

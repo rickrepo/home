@@ -43,7 +43,7 @@ export function sharpness(rgba: RgbaImage): number {
   return Math.max(0, sum2 / cnt - mean * mean);
 }
 
-/** Fraction (0..1) of pixels that are blown out (any channel-max >= 250) / crushed (luma <= 5). */
+/** Fraction (0..1) of pixels that are blown out (luma >= 250) / crushed (luma <= 5). */
 export function exposureClipping(rgba: RgbaImage): { over: number; under: number } {
   const n = rgba.width * rgba.height;
   if (n === 0) return { over: 0, under: 0 };
