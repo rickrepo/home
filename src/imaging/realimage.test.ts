@@ -1,0 +1,77 @@
+/**
+ * Real-photo validation harness (skipped unless RESTAGE_REAL_DIR points at a directory prepared by
+ * tools/prep_real.py). Runs liftObject + inpaint on a real room photo with a sloppy coarse mask,
+ * prints timings and writes raw outputs that `prep_real.py render` turns into PNGs.
+ *
+ *   python3 src/imaging/tools/prep_real.py prep tests/fixtures $DIR
+ *   RESTAGE_REAL_DIR=$DIR npx vitest run src/imaging/realimage
+ *   python3 src/imaging/tools/prep_real.py render $DIR
+ */
+import { describe, it, expect } from 'vitest';
+import type { RgbaImage, GrayImage } from '../core/types';
+import { liftObject, refineAlpha, inpaint, cropRgba, cropGray, dilate, maskBounds } from './index';
+
+const proc = (globalThis as any).process;
+const DIR: string | undefined = proc?.env?.RESTAGE_REAL_DIR;
+const fs = DIR ? proc.getBuiltinModule('node:fs') : null;
+
+function time<T>(label: string, fn: () => T, log: string[]): T {
+  const t0 = performance.now();
+  const r = fn();
+  const ms = performance.now() - t0;
+  log.push(`${label}: ${ms.toFixed(0)} ms`);
+  return r;
+}
+
+describe.skipIf(!DIR)('real image', () => {
+  it('lifts and removes objects', () => {
+    const meta = JSON.parse(fs.readFileSync(`${DIR}/meta.json`, 'utf8'));
+    const outputs: any[] = [];
+    const log: string[] = [];
+    const save = (name: string, data: Uint8Array | Uint8ClampedArray, width: number, height: number, channels: number, composite = false) => {
+      fs.writeFileSync(`${DIR}/${name}.bin`, data);
+      outputs.push({ name, file: `${name}.bin`, width, height, channels, composite });
+    };
+    for (const name of Object.keys(meta)) {
+      const m = meta[name];
+      const rgba: RgbaImage = {
+        width: m.width,
+        height: m.height,
+        data: new Uint8ClampedArray(fs.readFileSync(`${DIR}/${m.image}.rgba.bin`)),
+      };
+      const coarse: GrayImage = { width: m.width, height: m.height, data: new Uint8Array(fs.readFileSync(`${DIR}/${name}.mask.bin`)) };
+      expect(rgba.data.length).toBe(m.width * m.height * 4);
+
+      // warm-up (JIT) then timed runs
+      liftObject(rgba, coarse);
+      const lifted = time(`${name} liftObject full image ${m.width}x${m.height}`, () => liftObject(rgba, coarse), log);
+      const alphaFull = time(`${name} refineAlpha full image`, () => refineAlpha(rgba, coarse), log);
+      save(`${name}_cutout`, lifted.cutout.data, lifted.cutout.width, lifted.cutout.height, 4, true);
+      save(`${name}_alpha`, lifted.alpha.data, lifted.alpha.width, lifted.alpha.height, 1);
+      log.push(`${name} rect ${JSON.stringify(lifted.rect)}`);
+
+      // removal: mask = refined alpha (anything not fully transparent), slightly grown for shadows/fringe
+      const rm: GrayImage = { width: m.width, height: m.height, data: new Uint8Array(alphaFull.data.length) };
+      for (let i = 0; i < rm.data.length; i++) rm.data[i] = alphaFull.data[i] > 8 ? 255 : 0;
+      const rmask = dilate(rm, 3);
+      inpaint(rgba, rmask);
+      const filled = time(`${name} inpaint full image`, () => inpaint(rgba, rmask), log);
+      const b = maskBounds(rmask)!;
+      const pad = 140;
+      const view = {
+        x: Math.max(0, b.x - pad),
+        y: Math.max(0, b.y - pad),
+        width: Math.min(m.width, b.x + b.width + pad) - Math.max(0, b.x - pad),
+        height: Math.min(m.height, b.y + b.height + pad) - Math.max(0, b.y - pad),
+      };
+      const v = cropRgba(filled, view);
+      save(`${name}_inpaint`, v.data, v.width, v.height, 4);
+      const v0 = cropRgba(rgba, view);
+      save(`${name}_before`, v0.data, v0.width, v0.height, 4);
+      save(`${name}_inpaint_full`, filled.data, filled.width, filled.height, 4);
+    }
+    fs.writeFileSync(`${DIR}/outputs.json`, JSON.stringify(outputs));
+    fs.writeFileSync(`${DIR}/timings.txt`, log.join('\n') + '\n');
+    console.log(log.join('\n'));
+  }, 120000);
+});

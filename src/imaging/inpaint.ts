@@ -1,0 +1,601 @@
+import type { RgbaImage, GrayImage, FloatImage } from '../core/types';
+import { boxBlur, edtSq, makeRng, pushPull } from './util';
+
+export interface InpaintOptions {
+  /** Patch side in px at the solve resolution (odd, default 7). */
+  patchSize?: number;
+  /** EM (search + vote) iterations at the finest fully-solved level (default 4; coarser levels get more). */
+  iterations?: number;
+  /**
+   * Optional per-pixel label map (same size as the image). A hole pixel only copies from source
+   * pixels with the same label (e.g. 0 = floor, 1 = wall). Labels inside the hole say what the
+   * hole *should* become. If a label has no usable source pixels the constraint is dropped for it.
+   */
+  guide?: Uint8Array;
+  /**
+   * Largest side (px) of the working region that gets the full PatchMatch treatment (default 640).
+   * Finer pyramid levels above it are only refined lightly (NNF upsampling + a short local search),
+   * which re-synthesises full-resolution detail from real source patches at little cost.
+   */
+  maxSize?: number;
+}
+
+interface Level {
+  w: number;
+  h: number;
+  /** interleaved RGB, float */
+  img: Float32Array;
+  hole: Uint8Array;
+  guide: Uint8Array | null;
+}
+
+function downLevel(l: Level): Level {
+  const { w, h, img, hole, guide } = l;
+  const W = (w + 1) >> 1;
+  const H = (h + 1) >> 1;
+  const oimg = new Float32Array(W * H * 3);
+  const ohole = new Uint8Array(W * H);
+  const oguide = guide ? new Uint8Array(W * H) : null;
+  for (let Y = 0; Y < H; Y++) {
+    const y0 = Y * 2;
+    const y1 = y0 + 1 < h ? y0 + 1 : y0;
+    for (let X = 0; X < W; X++) {
+      const x0 = X * 2;
+      const x1 = x0 + 1 < w ? x0 + 1 : x0;
+      const i0 = y0 * w + x0;
+      const i1 = y0 * w + x1;
+      const i2 = y1 * w + x0;
+      const i3 = y1 * w + x1;
+      const k0 = 1 - hole[i0];
+      const k1 = 1 - hole[i1];
+      const k2 = 1 - hole[i2];
+      const k3 = 1 - hole[i3];
+      const s = k0 + k1 + k2 + k3;
+      const I = Y * W + X;
+      if (s < 4) ohole[I] = 1;
+      if (s > 0) {
+        const inv = 1 / s;
+        for (let c = 0; c < 3; c++) {
+          oimg[I * 3 + c] =
+            (img[i0 * 3 + c] * k0 + img[i1 * 3 + c] * k1 + img[i2 * 3 + c] * k2 + img[i3 * 3 + c] * k3) * inv;
+        }
+      }
+      if (oguide && guide) {
+        // prefer the label of a known pixel, else top-left
+        oguide[I] = k0 ? guide[i0] : k1 ? guide[i1] : k2 ? guide[i2] : k3 ? guide[i3] : guide[i0];
+      }
+    }
+  }
+  return { w: W, h: H, img: oimg, hole: ohole, guide: oguide };
+}
+
+/** Fill hole pixels of `fine` by bilinear upsampling of `coarse` (already complete). */
+function upsampleInto(fine: Level, coarse: Level): void {
+  const { w, h, img, hole } = fine;
+  const W = coarse.w;
+  const H = coarse.h;
+  const cimg = coarse.img;
+  for (let y = 0; y < h; y++) {
+    const fy = (y + 0.5) * 0.5 - 0.5;
+    let Y0 = Math.floor(fy);
+    const ty = fy - Y0;
+    let Y1 = Y0 + 1;
+    if (Y0 < 0) Y0 = 0;
+    if (Y1 > H - 1) Y1 = H - 1;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!hole[i]) continue;
+      const fx = (x + 0.5) * 0.5 - 0.5;
+      let X0 = Math.floor(fx);
+      const tx = fx - X0;
+      let X1 = X0 + 1;
+      if (X0 < 0) X0 = 0;
+      if (X1 > W - 1) X1 = W - 1;
+      const a = (Y0 * W + X0) * 3;
+      const b = (Y0 * W + X1) * 3;
+      const c = (Y1 * W + X0) * 3;
+      const d = (Y1 * W + X1) * 3;
+      for (let k = 0; k < 3; k++) {
+        img[i * 3 + k] =
+          (cimg[a + k] * (1 - tx) + cimg[b + k] * tx) * (1 - ty) + (cimg[c + k] * (1 - tx) + cimg[d + k] * tx) * ty;
+      }
+    }
+  }
+}
+
+interface SolveResult {
+  nnf: Int32Array;
+  /** last vote accumulators (rgb sum, weight sum) for every pixel touched by a target patch */
+  acc: Float32Array;
+  wsum: Float32Array;
+}
+
+/**
+ * PatchMatch + voting at one pyramid level. Returns null when the level has no usable
+ * targets / sources (then the hole keeps whatever initial colours it has).
+ */
+function solveLevel(
+  lv: Level,
+  prev: { nnf: Int32Array; w: number; h: number } | null,
+  patch: number,
+  emIters: number,
+  light: boolean,
+  rng: () => number,
+): SolveResult | null {
+  const { w, h, img, hole, guide } = lv;
+  const n = w * h;
+  const half = patch >> 1;
+  if (w < patch || h < patch) return null;
+
+  // pixels whose patch touches the hole
+  const hf = new Float32Array(n);
+  for (let i = 0; i < n; i++) hf[i] = hole[i];
+  boxBlur(hf, w, h, half, hf);
+  const valid = new Uint8Array(n);
+  let nTargets = 0;
+  let nValid = 0;
+  const labelCount = new Int32Array(256);
+  for (let y = half; y < h - half; y++) {
+    for (let x = half; x < w - half; x++) {
+      const i = y * w + x;
+      if (hf[i] > 1e-6) nTargets++;
+      else {
+        valid[i] = 1;
+        nValid++;
+        labelCount[guide ? guide[i] : 0]++;
+      }
+    }
+  }
+  if (nTargets === 0 || nValid === 0) return null;
+  const targets = new Int32Array(nTargets);
+  const srcList = new Int32Array(nValid);
+  const labelStart = new Int32Array(257);
+  for (let l = 0; l < 256; l++) labelStart[l + 1] = labelStart[l] + labelCount[l];
+  {
+    const fillPos = labelStart.slice(0, 256);
+    let t = 0;
+    for (let y = half; y < h - half; y++) {
+      for (let x = half; x < w - half; x++) {
+        const i = y * w + x;
+        if (valid[i]) srcList[fillPos[guide ? guide[i] : 0]++] = i;
+        else targets[t++] = i;
+      }
+    }
+  }
+  const randSrc = (label: number): number => {
+    const c = labelCount[label];
+    if (c > 0) return srcList[labelStart[label] + (rng() % c)];
+    return srcList[rng() % nValid];
+  };
+
+  const rowLen = patch * 3;
+  const pdist = (ti: number, si: number, best: number): number => {
+    let d = 0;
+    let a = (ti - half * w - half) * 3;
+    let b = (si - half * w - half) * 3;
+    const step = w * 3;
+    for (let r = 0; r < patch; r++) {
+      for (let k = 0; k < rowLen; k++) {
+        const df = img[a + k] - img[b + k];
+        d += df * df;
+      }
+      if (d >= best) return d;
+      a += step;
+      b += step;
+    }
+    return d;
+  };
+
+  const nnf = new Int32Array(n).fill(-1);
+  const dist = new Float32Array(n);
+  const acc = new Float32Array(n * 3);
+  const wsum = new Float32Array(n);
+
+  // ---- initialise the field ----
+  for (let t = 0; t < nTargets; t++) {
+    const ti = targets[t];
+    const lab = guide ? guide[ti] : 0;
+    let s = -1;
+    if (prev) {
+      const x = ti % w;
+      const y = (ti - x) / w;
+      const cx = Math.min(prev.w - 1, x >> 1);
+      const cy = Math.min(prev.h - 1, y >> 1);
+      const ps = prev.nnf[cy * prev.w + cx];
+      if (ps >= 0) {
+        const psx = ps % prev.w;
+        const psy = (ps - psx) / prev.w;
+        let sx = psx * 2 + (x & 1);
+        let sy = psy * 2 + (y & 1);
+        sx = sx < half ? half : sx > w - half - 1 ? w - half - 1 : sx;
+        sy = sy < half ? half : sy > h - half - 1 ? h - half - 1 : sy;
+        let c = sy * w + sx;
+        if (!(valid[c] && (!guide || guide[c] === lab || labelCount[lab] === 0))) {
+          // look for a valid neighbour close by
+          c = -1;
+          for (let tries = 0; tries < 8 && c < 0; tries++) {
+            let qx = sx + ((rng() % 7) - 3);
+            let qy = sy + ((rng() % 7) - 3);
+            qx = qx < half ? half : qx > w - half - 1 ? w - half - 1 : qx;
+            qy = qy < half ? half : qy > h - half - 1 ? h - half - 1 : qy;
+            const q = qy * w + qx;
+            if (valid[q] && (!guide || guide[q] === lab || labelCount[lab] === 0)) c = q;
+          }
+        }
+        s = c;
+      }
+    }
+    if (s < 0) s = randSrc(lab);
+    nnf[ti] = s;
+  }
+
+  const vote = (useDist: boolean): void => {
+    acc.fill(0);
+    wsum.fill(0);
+    let k = 0;
+    if (useDist) {
+      let mean = 0;
+      for (let t = 0; t < nTargets; t++) mean += dist[targets[t]];
+      mean /= nTargets;
+      // weights fall off for patches that match worse than typical
+      k = 1 / Math.max(mean * 0.6, patch * patch * 3 * 16);
+    }
+    for (let t = 0; t < nTargets; t++) {
+      const ti = targets[t];
+      const si = nnf[ti];
+      const wt = useDist ? Math.exp(-dist[ti] * k) + 1e-4 : 1;
+      let a = ti - half * w - half;
+      let b = (si - half * w - half) * 3;
+      for (let r = 0; r < patch; r++) {
+        for (let c = 0; c < patch; c++) {
+          const p = a + c;
+          const q = b + c * 3;
+          acc[p * 3] += img[q] * wt;
+          acc[p * 3 + 1] += img[q + 1] * wt;
+          acc[p * 3 + 2] += img[q + 2] * wt;
+          wsum[p] += wt;
+        }
+        a += w;
+        b += w * 3;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      if (hole[i] && wsum[i] > 0) {
+        const inv = 1 / wsum[i];
+        img[i * 3] = acc[i * 3] * inv;
+        img[i * 3 + 1] = acc[i * 3 + 1] * inv;
+        img[i * 3 + 2] = acc[i * 3 + 2] * inv;
+      }
+    }
+  };
+
+  if (prev) vote(false);
+
+  const maxR = light ? 4 : Math.max(w, h);
+  const xmax = w - half - 1;
+  const ymax = h - half - 1;
+  for (let it = 0; it < emIters; it++) {
+    for (let t = 0; t < nTargets; t++) {
+      const ti = targets[t];
+      dist[ti] = pdist(ti, nnf[ti], Infinity);
+    }
+    const passes = 2;
+    for (let pass = 0; pass < passes; pass++) {
+      const fwd = pass % 2 === 0;
+      const dx = fwd ? -1 : 1;
+      const dy = fwd ? -w : w;
+      for (let tt = 0; tt < nTargets; tt++) {
+        const ti = targets[fwd ? tt : nTargets - 1 - tt];
+        let best = dist[ti];
+        let bs = nnf[ti];
+        const lab = guide ? guide[ti] : 0;
+        const free = !guide || labelCount[lab] === 0;
+        // propagation
+        let nb = nnf[ti + dx];
+        if (nb >= 0) {
+          const c = nb - dx;
+          if (c !== bs && valid[c] && (free || guide![c] === lab)) {
+            const d = pdist(ti, c, best);
+            if (d < best) {
+              best = d;
+              bs = c;
+            }
+          }
+        }
+        nb = nnf[ti + dy];
+        if (nb >= 0) {
+          const c = nb - dy;
+          if (c !== bs && c >= 0 && c < n && valid[c] && (free || guide![c] === lab)) {
+            const d = pdist(ti, c, best);
+            if (d < best) {
+              best = d;
+              bs = c;
+            }
+          }
+        }
+        // random search around the current best
+        let bx = bs % w;
+        let by = (bs - bx) / w;
+        for (let R = maxR; R >= 1; R >>= 1) {
+          let cx = bx + ((rng() % (2 * R + 1)) - R);
+          let cy = by + ((rng() % (2 * R + 1)) - R);
+          cx = cx < half ? half : cx > xmax ? xmax : cx;
+          cy = cy < half ? half : cy > ymax ? ymax : cy;
+          const c = cy * w + cx;
+          if (c !== bs && valid[c] && (free || guide![c] === lab)) {
+            const d = pdist(ti, c, best);
+            if (d < best) {
+              best = d;
+              bs = c;
+              bx = cx;
+              by = cy;
+            }
+          }
+        }
+        nnf[ti] = bs;
+        dist[ti] = best;
+      }
+    }
+    vote(true);
+  }
+  return { nnf, acc, wsum };
+}
+
+/**
+ * Removes the masked object (mask >= 128) and synthesises plausible background with multi-scale
+ * PatchMatch (coarse-to-fine, weighted patch voting), seeded by a push-pull diffusion fill.
+ * Only a region around the mask is processed, so cost depends on the hole size rather than on
+ * the image size. Deterministic. Returns a new image; pixels outside a thin feather ring around
+ * the mask are untouched.
+ */
+export function inpaint(rgba: RgbaImage, mask: GrayImage, opts?: InpaintOptions): RgbaImage {
+  const W = rgba.width;
+  const H = rgba.height;
+  if (mask.width !== W || mask.height !== H) throw new Error('inpaint: mask size mismatch');
+  const N = W * H;
+  const out: RgbaImage = { width: W, height: H, data: new Uint8ClampedArray(rgba.data) };
+  if (opts?.guide && opts.guide.length !== N) throw new Error('inpaint: guide size mismatch');
+  let patch = Math.max(3, Math.round(opts?.patchSize ?? 7)) | 1;
+  const iterations = Math.max(1, Math.round(opts?.iterations ?? 4));
+  const maxSize = Math.max(32, opts?.maxSize ?? 640);
+
+  const hole0 = new Uint8Array(N);
+  let count = 0;
+  for (let i = 0; i < N; i++) {
+    if (mask.data[i] >= 128) {
+      hole0[i] = 1;
+      count++;
+    }
+  }
+  if (count === 0 || count === N) return out;
+
+  // grow the hole slightly: soft object edges / fringe pixels must not survive as a ghost outline
+  const GROW = 2;
+  const dHole = edtSq(hole0, W, H);
+  let holeFull = new Uint8Array(N);
+  let grown = 0;
+  for (let i = 0; i < N; i++) {
+    if (dHole[i] <= GROW * GROW) {
+      holeFull[i] = 1;
+      grown++;
+    }
+  }
+  if (grown === N) holeFull = hole0;
+
+  // ---- region of interest ----
+  let bx0 = W;
+  let by0 = H;
+  let bx1 = -1;
+  let by1 = -1;
+  for (let y = 0; y < H; y++) {
+    const o = y * W;
+    for (let x = 0; x < W; x++) {
+      if (holeFull[o + x]) {
+        if (x < bx0) bx0 = x;
+        if (x > bx1) bx1 = x;
+        if (y < by0) by0 = y;
+        if (y > by1) by1 = y;
+      }
+    }
+  }
+  const bw = bx1 - bx0 + 1;
+  const bh = by1 - by0 + 1;
+  const margin = Math.min(512, Math.max(40, Math.round(0.75 * Math.max(bw, bh))));
+  const rx0 = Math.max(0, bx0 - margin);
+  const ry0 = Math.max(0, by0 - margin);
+  const rx1 = Math.min(W, bx1 + 1 + margin);
+  const ry1 = Math.min(H, by1 + 1 + margin);
+  const w = rx1 - rx0;
+  const h = ry1 - ry0;
+  const n = w * h;
+
+  const base: Level = {
+    w,
+    h,
+    img: new Float32Array(n * 3),
+    hole: new Uint8Array(n),
+    guide: opts?.guide ? new Uint8Array(n) : null,
+  };
+  const src = rgba.data;
+  for (let y = 0; y < h; y++) {
+    const so = (y + ry0) * W + rx0;
+    const o = y * w;
+    for (let x = 0; x < w; x++) {
+      const s4 = (so + x) * 4;
+      const i = o + x;
+      base.hole[i] = holeFull[so + x];
+      if (!base.hole[i]) {
+        base.img[i * 3] = src[s4];
+        base.img[i * 3 + 1] = src[s4 + 1];
+        base.img[i * 3 + 2] = src[s4 + 2];
+      }
+      if (base.guide) base.guide[i] = opts!.guide![so + x];
+    }
+  }
+
+  // ---- pyramid ----
+  const inv = new Uint8Array(n);
+  for (let i = 0; i < n; i++) inv[i] = 1 - base.hole[i];
+  const dKnown = edtSq(inv, w, h); // distance from hole pixels to nearest known pixel
+  let inR = 0;
+  for (let i = 0; i < n; i++) if (base.hole[i] && dKnown[i] > inR) inR = dKnown[i];
+  inR = Math.sqrt(inR);
+  while (patch > 3 && Math.min(w, h) < patch * 2) patch -= 2;
+  const levels: Level[] = [base];
+  while (levels.length < 10) {
+    const top = levels[levels.length - 1];
+    const scale = 1 << (levels.length - 1);
+    const mustShrink = Math.max(top.w, top.h) > maxSize;
+    if (!mustShrink && inR / scale <= 1.5) break;
+    if (Math.min(top.w, top.h) < patch * 6 && !mustShrink) break;
+    if (Math.min(top.w, top.h) < 2) break;
+    levels.push(downLevel(top));
+  }
+
+  // ---- seed the coarsest level with a smooth fill ----
+  {
+    const top = levels[levels.length - 1];
+    const tn = top.w * top.h;
+    const r = new Float32Array(tn);
+    const g = new Float32Array(tn);
+    const b = new Float32Array(tn);
+    const wt = new Float32Array(tn);
+    for (let i = 0; i < tn; i++) {
+      r[i] = top.img[i * 3];
+      g[i] = top.img[i * 3 + 1];
+      b[i] = top.img[i * 3 + 2];
+      wt[i] = top.hole[i] ? 0 : 1;
+    }
+    pushPull([r, g, b], wt, top.w, top.h, 2);
+    for (let i = 0; i < tn; i++) {
+      if (top.hole[i]) {
+        top.img[i * 3] = r[i];
+        top.img[i * 3 + 1] = g[i];
+        top.img[i * 3 + 2] = b[i];
+      }
+    }
+  }
+
+  // ---- coarse to fine ----
+  const rng = makeRng(0x5eed1234);
+  let prev: { nnf: Int32Array; w: number; h: number } | null = null;
+  let last: SolveResult | null = null;
+  for (let li = levels.length - 1; li >= 0; li--) {
+    const lv = levels[li];
+    const coarsest = li === levels.length - 1;
+    if (!coarsest) upsampleInto(lv, levels[li + 1]);
+    const light = !coarsest && Math.max(lv.w, lv.h) > maxSize;
+    const em = light ? 1 : coarsest ? iterations * 3 : iterations + Math.min(li, 4);
+    const res = solveLevel(lv, prev, patch, em, light, rng);
+    prev = res ? { nnf: res.nnf, w: lv.w, h: lv.h } : null;
+    if (li === 0) last = res;
+  }
+
+  // ---- seam correction + feather + composite ----
+  const S = base.img;
+  const dr = new Float32Array(n);
+  const dg = new Float32Array(n);
+  const db = new Float32Array(n);
+  const ring = new Float32Array(n);
+  let haveRing = false;
+  if (last) {
+    const { acc, wsum } = last;
+    for (let y = 0; y < h; y++) {
+      const so = (y + ry0) * W + rx0;
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (base.hole[i] || wsum[i] <= 0) continue;
+        const s4 = (so + x) * 4;
+        const k = 1 / wsum[i];
+        // S on the ring = what the synthesis "thinks" the known pixel looks like
+        S[i * 3] = acc[i * 3] * k;
+        S[i * 3 + 1] = acc[i * 3 + 1] * k;
+        S[i * 3 + 2] = acc[i * 3 + 2] * k;
+        dr[i] = src[s4] - S[i * 3];
+        dg[i] = src[s4 + 1] - S[i * 3 + 1];
+        db[i] = src[s4 + 2] - S[i * 3 + 2];
+        ring[i] = 1;
+        haveRing = true;
+      }
+    }
+  }
+  if (haveRing) {
+    // low-pass the ring difference (normalised blur), then extend it smoothly into the hole
+    const tmp = new Float32Array(n);
+    const rb = boxBlur(ring, w, h, 3, new Float32Array(n), tmp);
+    boxBlur(dr, w, h, 3, dr, tmp);
+    boxBlur(dg, w, h, 3, dg, tmp);
+    boxBlur(db, w, h, 3, db, tmp);
+    for (let i = 0; i < n; i++) {
+      if (ring[i]) {
+        const k = 1 / rb[i];
+        dr[i] *= k;
+        dg[i] *= k;
+        db[i] *= k;
+      } else {
+        dr[i] = dg[i] = db[i] = 0;
+      }
+    }
+    pushPull([dr, dg, db], ring, w, h, 1);
+  }
+  const dEdge = edtSq(base.hole, w, h);
+  const FEATHER = 3;
+  const LIM = 48;
+  const od = out.data;
+  for (let y = 0; y < h; y++) {
+    const so = (y + ry0) * W + rx0;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      let wt: number;
+      if (base.hole[i]) wt = 1;
+      else if (ring[i] && dEdge[i] < FEATHER * FEATHER) wt = 1 - Math.sqrt(dEdge[i]) / FEATHER;
+      else continue;
+      const s4 = (so + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        let d = c === 0 ? dr[i] : c === 1 ? dg[i] : db[i];
+        d = d < -LIM ? -LIM : d > LIM ? LIM : d;
+        const v = S[i * 3 + c] + d;
+        od[s4 + c] = wt >= 1 ? v + 0.5 : od[s4 + c] * (1 - wt) + v * wt + 0.5;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Smoothly fills `src` inside the mask (>=128) from the values around it (push-pull +
+ * Laplace relaxation => membrane-like surface). Non-finite source samples are treated as unknown
+ * too. If nothing is known the input is returned unchanged (copy).
+ */
+export function fillFloat(src: FloatImage, mask: GrayImage): FloatImage {
+  const { width: w, height: h } = src;
+  if (mask.width !== w || mask.height !== h) throw new Error('fillFloat: mask size mismatch');
+  const n = w * h;
+  const data = new Float32Array(src.data);
+  const wt = new Float32Array(n);
+  let known = 0;
+  for (let i = 0; i < n; i++) {
+    if (mask.data[i] < 128 && Number.isFinite(data[i])) {
+      wt[i] = 1;
+      known++;
+    } else data[i] = 0;
+  }
+  if (known === 0) return { width: w, height: h, data: new Float32Array(src.data) };
+  if (known === n) return { width: w, height: h, data };
+  pushPull([data], wt, w, h, 2);
+  // a few full-resolution relaxation sweeps to remove residual grid structure
+  for (let it = 0; it < 4; it++) {
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (wt[i]) continue;
+        const l = x > 0 ? data[i - 1] : data[i];
+        const r = x < w - 1 ? data[i + 1] : data[i];
+        const u = y > 0 ? data[i - w] : data[i];
+        const d = y < h - 1 ? data[i + w] : data[i];
+        data[i] = (l + r + u + d) * 0.25;
+      }
+    }
+  }
+  return { width: w, height: h, data };
+}

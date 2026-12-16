@@ -1,0 +1,163 @@
+/**
+ * Main-thread client for the Restage ML worker.
+ *
+ *   const ml = new MlClient({ onProgress: (p) => ... });
+ *   const depth = await ml.estimateDepth(bitmap);
+ *   await ml.segmentSetImage(bitmap2);
+ *   const { mask } = await ml.segmentPoints([{ x, y, label: 1 }]);
+ *
+ * OWNERSHIP OF INPUT IMAGES
+ * - `ImageBitmap` inputs are TRANSFERRED to the worker: after the call the caller's bitmap is
+ *   detached (width/height 0, unusable). If you still need it, pass a copy:
+ *   `ml.estimateDepth(await createImageBitmap(bitmap))`, or pass `{ transfer: false }`
+ *   (structured-clones the bitmap, which costs a copy).
+ * - `RgbaImage` inputs are COPIED by default (the caller keeps its pixels). Pass
+ *   `{ transfer: true }` to hand the buffer over without a copy (the caller's `data` is detached).
+ * - Results (depth data, masks) are transferred from the worker; the caller owns them.
+ *
+ * All calls are queued in the worker and run strictly one at a time.
+ * The worker is created lazily on first use.
+ */
+import type { GrayImage, RawDepth, RgbaImage } from '../core/types';
+import type {
+  MlBackendInfo, MlImage, MlProgress, MlRequest, MlRequestEnvelope, MlResponse, MlResultMap,
+  MlWorkerOptions, SegBox, SegPoint, SegResult,
+} from './protocol';
+import type { MlModelKey } from './models';
+
+export type { MlBackendInfo, MlImage, MlProgress, MlWorkerOptions, SegBox, SegPoint, SegResult };
+export type { MlModelKey };
+
+export interface MlClientOptions {
+  onProgress?: (p: MlProgress) => void;
+  /** Debug / test overrides (force a backend, override dtypes). */
+  worker?: MlWorkerOptions;
+}
+export interface MlImageOptions {
+  /** See "ownership of input images" above. Default: true for ImageBitmap, false for RgbaImage. */
+  transfer?: boolean;
+}
+
+interface Pending { resolve: (v: any) => void; reject: (e: Error) => void }
+
+export class MlClient {
+  private worker: Worker | null = null;
+  private pending = new Map<number, Pending>();
+  private nextId = 1;
+  private disposed = false;
+  private readonly opts: MlClientOptions;
+
+  constructor(opts: MlClientOptions = {}) {
+    this.opts = opts;
+  }
+
+  /** Which backend the worker uses (probes WebGPU; does not download any model). Reflects a WASM fallback in `note` once it happened. */
+  backend(): Promise<MlBackendInfo> {
+    return this.call({ op: 'backend' });
+  }
+
+  /** Monocular depth. Output keeps the image aspect ratio (network resolution, long side ~518), kind 'relative-disparity' for Depth Anything V2. */
+  estimateDepth(image: MlImage, o?: MlImageOptions): Promise<RawDepth> {
+    return this.call({ op: 'depth', image }, this.imageTransfer(image, o));
+  }
+
+  /** Computes + caches the SAM image embedding. Returns a key. Only one image is "current". */
+  segmentSetImage(image: MlImage, o?: MlImageOptions): Promise<string> {
+    return this.call({ op: 'segSetImage', image }, this.imageTransfer(image, o));
+  }
+
+  /**
+   * Decodes a mask for the current image from point prompts (+ optional box), in pixel coords of
+   * the image given to segmentSetImage. mask is FULL image resolution, 0..255 soft
+   * (sigmoid of bilinearly upsampled logits * 255, not thresholded).
+   * Pass ALL points of the current selection each time (the decoder is stateless).
+   */
+  segmentPoints(points: SegPoint[], box?: SegBox): Promise<SegResult> {
+    return this.call({ op: 'segPoints', points, box });
+  }
+
+  /** Optional high-quality matte (BiRefNet-lite) of the salient object in an image crop; alpha at input resolution. Loaded lazily only when called. */
+  matte(image: MlImage, o?: MlImageOptions): Promise<GrayImage> {
+    return this.call({ op: 'matte', image }, this.imageTransfer(image, o));
+  }
+
+  /** Preload (download + create sessions for) models: which = subset of ['depth','segment','matte']. */
+  async preload(which: MlModelKey[]): Promise<void> {
+    await this.call({ op: 'preload', which });
+  }
+
+  /** Free model sessions (and the cached SAM embedding for 'segment') to reclaim memory. They reload from the browser cache on next use. */
+  async unload(which: MlModelKey[]): Promise<void> {
+    await this.call({ op: 'unload', which });
+  }
+
+  /** Terminates the worker. Pending calls reject. The client cannot be used afterwards. */
+  dispose(): void {
+    this.disposed = true;
+    this.worker?.terminate();
+    this.worker = null;
+    this.failAll(new Error('MlClient disposed'));
+  }
+
+  /* -------------------------------------------------------------- */
+
+  private imageTransfer(image: MlImage, o?: MlImageOptions): Transferable[] {
+    const isBitmap = typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap;
+    const transfer = o?.transfer ?? isBitmap;
+    if (!transfer) return [];
+    return isBitmap ? [image as ImageBitmap] : [(image as RgbaImage).data.buffer as ArrayBuffer];
+  }
+
+  private failAll(err: Error) {
+    const all = [...this.pending.values()];
+    this.pending.clear();
+    for (const p of all) p.reject(err);
+  }
+
+  private ensureWorker(): Worker {
+    if (this.disposed) throw new Error('MlClient disposed');
+    if (this.worker) return this.worker;
+    const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (ev: MessageEvent<MlResponse>) => {
+      const m = ev.data;
+      if (m.type === 'progress') {
+        try { this.opts.onProgress?.(m.progress); } catch (e) { console.error(e); }
+        return;
+      }
+      const p = this.pending.get(m.id);
+      if (!p) return;
+      this.pending.delete(m.id);
+      if (m.type === 'result') p.resolve(m.result);
+      else p.reject(new Error(m.message));
+    };
+    w.onerror = (ev) => {
+      // Script failed to load or an uncaught error escaped the job queue: the worker is unusable.
+      ev.preventDefault?.();
+      if (this.worker === w) this.worker = null;
+      w.terminate();
+      this.failAll(new Error(`ML worker crashed: ${ev.message || 'failed to load'}`));
+    };
+    w.onmessageerror = () => this.failAll(new Error('ML worker message could not be deserialised'));
+    this.worker = w;
+    const init: MlRequestEnvelope = { id: 0, req: { op: 'init', options: this.opts.worker ?? {} } };
+    w.postMessage(init);
+    return w;
+  }
+
+  private call<K extends MlRequest['op']>(
+    req: Extract<MlRequest, { op: K }>, transfer: Transferable[] = [],
+  ): Promise<MlResultMap[K]> {
+    return new Promise((resolve, reject) => {
+      let w: Worker;
+      try { w = this.ensureWorker(); } catch (e) { reject(e as Error); return; }
+      const id = this.nextId++;
+      this.pending.set(id, { resolve, reject });
+      try {
+        w.postMessage({ id, req } satisfies MlRequestEnvelope, transfer);
+      } catch (e) {
+        this.pending.delete(id);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+  }
+}

@@ -1,0 +1,1 @@
+{"width":784,"height":518,"imageWidth":1500,"imageHeight":1000,"min":0.3937385082244873,"max":9.27706241607666,"kind":"relative-disparity","model":"onnx-community/depth-anything-v2-small"}
