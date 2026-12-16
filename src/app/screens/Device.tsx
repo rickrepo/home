@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { detectCapabilities, type Capabilities } from '../../capture';
 import type { MlBackendInfo } from '../../ml/client';
 import { ml } from '../pipeline';
+import { eraseAllData } from '../db';
 import { go, setHqMatte, setUnits, toast, useApp, withBusy } from '../state';
 import { Btn, I } from '../ui';
 
@@ -48,7 +49,18 @@ export function Device() {
             <Row k="Local storage" v={storage || '—'} />
           </div>
         ) : <p class="muted">Checking…</p>}
-        <p class="muted pad">Everything — photos, depth, cut-outs, room models — stays on this device. The only downloads are the AI models, once.</p>
+        <h3>Privacy</h3>
+        <div class="list">
+          <p class="muted">Your photos, videos, cut-outs and room models never leave this device. They are processed on the phone and
+            stored only in this browser's storage — there is no server, no account and no upload. The only network traffic is a
+            one-time download of the AI models from Hugging Face, and the app is locked so it cannot send data anywhere else.
+            Images leave the device only if you tap Share or Save yourself.</p>
+          <Btn icon={I.trash} kind="danger" label="Erase everything on this device" onClick={async () => {
+            if (!confirm('Delete all scenes, library items, room scans, settings and downloaded models from this device?')) return;
+            await withBusy('Erasing', eraseAllData);
+            location.reload();
+          }} />
+        </div>
       </main>
     </div>
   );

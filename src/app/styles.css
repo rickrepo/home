@@ -149,3 +149,4 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .progress i { display: block; height: 100%; background: var(--accent); transition: width .2s; }
 .toast { position: fixed; left: 50%; bottom: calc(150px + var(--sab)); transform: translateX(-50%); z-index: 60; background: #f1f5f9; color: #0b0d10; padding: 10px 16px; border-radius: 12px; font-weight: 550; max-width: 88%; text-align: center; box-shadow: 0 8px 24px #000a; }
 .toast.error { background: #fecaca; }
+.privacy-note { margin: 14px 0 0; }

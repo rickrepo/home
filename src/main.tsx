@@ -49,5 +49,5 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
       location.reload();
     }
   });
-  window.addEventListener('load', () => void navigator.serviceWorker.register('./sw.js').catch(() => {}));
+  window.addEventListener('load', () => void navigator.serviceWorker.register('./sw.js').catch((e) => console.error('Service worker failed to register', e)));
 }

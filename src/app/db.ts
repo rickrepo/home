@@ -51,3 +51,17 @@ export async function requestPersistence(): Promise<boolean> {
     return false;
   }
 }
+
+/** Removes everything Restage has stored on this device: scenes, library, rooms, settings and cached models. */
+export async function eraseAllData(): Promise<void> {
+  try { (await open()).close(); } catch { /* not open */ }
+  dbp = null;
+  await new Promise<void>((res) => {
+    const r = indexedDB.deleteDatabase(DB);
+    r.onsuccess = r.onerror = r.onblocked = () => res();
+  });
+  if ('caches' in self) for (const k of await caches.keys()) await caches.delete(k);
+  localStorage.clear();
+  sessionStorage.clear();
+  for (const reg of (await navigator.serviceWorker?.getRegistrations?.()) ?? []) await reg.unregister();
+}

@@ -81,6 +81,7 @@ export function Home() {
                 <li><b>Scan furniture</b> at a store with a short video; tap the piece to lift it out cleanly.</li>
                 <li><b>Drag it in</b> at true size, replace what's there, and flip between looks.</li>
               </ol>
+              <p class="muted privacy-note">Private by design: photos are processed on your phone and never uploaded.</p>
             </div>
           )
         )}
