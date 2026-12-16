@@ -8,9 +8,16 @@ import { dirname, join } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = join(here, '..', 'fixtures');
-const out = join(here, 'data');
-const names = process.argv.slice(2).length ? process.argv.slice(2) : ['room1', 'room2', 'office', 'lounge'];
+let out = join(here, 'data');
+// optional: --dir IN_OUT_DIR  -> process every .jpg in that directory, writing .bin/.json next to it
+const dirArg = process.argv.indexOf('--dir');
+const { readdirSync } = await import('node:fs');
+const customDir = dirArg >= 0 ? process.argv[dirArg + 1] : null;
+const names = customDir
+  ? readdirSync(customDir).filter((f) => f.endsWith('.jpg')).map((f) => f.slice(0, -4))
+  : process.argv.slice(2).length ? process.argv.slice(2) : ['room1', 'room2', 'office', 'lounge'];
 
+if (customDir) out = customDir;
 const MODEL = 'onnx-community/depth-anything-v2-small';
 // Use model + processor directly (the 'depth-estimation' pipeline upsamples to the photo size;
 // we want the network's native ~518 px output, which is what the app feeds to the geometry module).
@@ -18,7 +25,7 @@ const model = await AutoModelForDepthEstimation.from_pretrained(MODEL, { dtype: 
 const processor = await AutoImageProcessor.from_pretrained(MODEL);
 const depth = async (img) => model(await processor(img));
 for (const name of names) {
-  const img = await RawImage.read(join(fixtures, name + '.jpg'));
+  const img = await RawImage.read(join(customDir ?? fixtures, name + '.jpg'));
   const t0 = performance.now();
   const res = await depth(img);
   const t = res.predicted_depth;

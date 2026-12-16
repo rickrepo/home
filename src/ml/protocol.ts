@@ -37,7 +37,10 @@ export interface MlWorkerOptions {
   forceDevice?: 'webgpu' | 'wasm';
   /** Override dtypes, e.g. { depth: 'fp32', segmentEncoder: 'fp32', segmentDecoder: 'q8', matte: 'fp16' }. */
   dtype?: Partial<Record<'depth' | 'segmentEncoder' | 'segmentDecoder' | 'matte', 'fp32' | 'fp16' | 'q8'>>;
-  matteSessionOptions?: Record<string, unknown>;
+  /** Use this matte model when running on WASM (see ML_MODELS.matte.wasmFallback). */
+  matteWasmFallback?: { id: string; dtype: 'fp32' | 'fp16' | 'q8'; output: 'logits' | 'probability' };
+  /** Test hook: make the first WebGPU job throw, to exercise the automatic WASM fallback. */
+  debugFailWebGpuOnce?: boolean;
   /** WASM thread count (only effective when the page is cross-origin isolated). */
   wasmThreads?: number;
 }

@@ -506,6 +506,8 @@ interface UpCandidate {
 }
 
 const SIGMA_VERT = 0.12;
+/** Score penalty (in image-fraction units) for deviating 3° from the sensor up. */
+const PRIOR_WEIGHT = 0.012;
 
 function searchUp(g: Grid, hyp: PlaneHyp, cfg: UpSearchCfg, refs: RefSample[]): UpCandidate | null {
   const st = floorStats(hyp.p, g);
@@ -531,9 +533,9 @@ function searchUp(g: Grid, hyp: PlaneHyp, cfg: UpSearchCfg, refs: RefSample[]): 
     if (far < minFar) s -= 0.3 * (1 - far / minFar);
     if (refs.length >= 2) s -= 0.05 * Math.min(40, refInconsistency(refs, A, B) / (0.03 * 0.03));
     if (prior) {
-      const dp = (pitch - priorPitch) / (2.5 * DEG);
-      const dr = (roll - priorRoll) / (2.5 * DEG);
-      s -= 0.03 * (dp * dp + dr * dr);
+      const dp = (pitch - priorPitch) / (3 * DEG);
+      const dr = (roll - priorRoll) / (3 * DEG);
+      s -= PRIOR_WEIGHT * (dp * dp + dr * dr);
     } else {
       const dp = (pitch - 8 * DEG) / (30 * DEG);
       const dr = roll / (6 * DEG);
@@ -707,6 +709,52 @@ function finalFit(g: Grid, up: Vec3, A0: number, B0: number, fixB0: boolean): Fi
   return end;
 }
 
+/** Minimum fraction of the image that must be solid floor for the fit to be trusted. */
+const MIN_SOLID_FLOOR = 0.02;
+
+/**
+ * Floor rays flatter than this (q = -(up·r), floor farther than 1/q camera heights) cannot
+ * establish a floor on their own: the inlier tolerance is as large as q itself up there.
+ */
+const MIN_Q_SOLID = 0.1;
+
+/**
+ * Solid floor support: number of floor-inlier cells (q >= MIN_Q_SOLID) whose 3x3 neighbourhood is
+ * (almost) all floor inliers, and the spread of q over them (a line fit needs a range of distances).
+ */
+function solidFloorCells(g: Grid, up: Vec3, A: number, B: number): { solid: number; qSpan: number } {
+  const { d, x, y, n, valid, gw, gh } = g;
+  const inl = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!valid[i]) continue;
+    const qi = -(up[0] * x[i] + up[1] * y[i] + up[2]);
+    if (qi < MIN_Q_SOLID) continue;
+    const pred = A * d[i] + B;
+    if (pred > 0 && Math.abs(pred - qi) < inlierThr(pred)) inl[i] = 1;
+  }
+  const qs: number[] = [];
+  for (let gy = 0; gy < gh; gy++)
+    for (let gx = 0; gx < gw; gx++) {
+      const i = gy * gw + gx;
+      if (!inl[i]) continue;
+      let c = 0, t = 0;
+      for (let oy = -1; oy <= 1; oy++) {
+        const yy = gy + oy;
+        if (yy < 0 || yy >= gh) continue;
+        for (let ox = -1; ox <= 1; ox++) {
+          const xx = gx + ox;
+          if (xx < 0 || xx >= gw) continue;
+          t++;
+          c += inl[yy * gw + xx];
+        }
+      }
+      if (c >= t - 1) qs.push(-(up[0] * x[i] + up[1] * y[i] + up[2]));
+    }
+  qs.sort((p, q) => p - q);
+  const m = qs.length;
+  return { solid: m, qSpan: m ? qs[Math.floor(0.9 * (m - 1))] - qs[Math.floor(0.1 * (m - 1))] : 0 };
+}
+
 /** Re-fit A with the far 0.5-percentile pinned to inverse depth `farInv` (unit-height units). */
 function constrainedFit(g: Grid, up: Vec3, A0: number, B0: number, farInv: number): { A: number; B: number } {
   const { d, x, y, n, valid } = g;
@@ -732,30 +780,19 @@ function constrainedFit(g: Grid, up: Vec3, A0: number, B0: number, farInv: numbe
 /* Fallback when there is no floor consensus                           */
 /* ------------------------------------------------------------------ */
 
-function fallbackLine(g: Grid, up: Vec3, fixB0: boolean): { A: number; B: number } {
-  const { d, x, y, gw, gh, valid } = g;
-  // median disparity & q of the bottom rows
-  const ds: number[] = [];
-  const qs: number[] = [];
-  for (let gy = Math.max(0, gh - 3); gy < gh; gy++)
-    for (let gx = 0; gx < gw; gx++) {
-      const i = gy * gw + gx;
-      if (!valid[i]) continue;
-      ds.push(d[i]);
-      qs.push(-(up[0] * x[i] + up[1] * y[i] + up[2]));
-    }
-  ds.sort((a, b) => a - b);
-  qs.sort((a, b) => a - b);
-  const dB = ds.length ? ds[ds.length >> 1] : g.dHi;
-  const qB = qs.length ? qs[qs.length >> 1] : 0;
+/**
+ * Generic indoor prior used when no floor can be found (so the bottom of the image is NOT
+ * floor either): nearest content ~0.8 m, farthest ~6 m, for a 1.45 m camera height.
+ */
+function fallbackLine(g: Grid, fixB0: boolean): { A: number; B: number } {
+  const nearInv = ASSUMED_CAMERA_HEIGHT / 0.8;
+  const farInv = ASSUMED_CAMERA_HEIGHT / 6;
   if (fixB0) {
-    // nearest content ~ 1 camera height away along its ray
-    const A = qB > 0.15 ? qB / dB : 1.2 / g.dHi;
-    return { A, B: 0 };
+    // metric model: keep its own shape, put the median content at ~2.5 m
+    const mid = (g.dLo + g.dHi) / 2 || 1;
+    return { A: ASSUMED_CAMERA_HEIGHT / 2.5 / mid, B: 0 };
   }
-  const farInv = 0.2; // far point ~5 camera heights (~7 m)
-  let A = qB > 0.25 && dB > g.dLo + 0.2 * g.range ? (qB - farInv) / (dB - g.dLo) : NaN;
-  if (!(A > 0)) A = (1.6 - farInv) / g.range; // nearest content ~0.9 m
+  const A = (nearInv - farInv) / g.range;
   return { A, B: farInv - A * g.dLo };
 }
 
@@ -934,22 +971,21 @@ export function solveCalibration(raw: RawDepth, intrinsics: Intrinsics, opts: So
     }
   }
 
-  let fit: FinalFit | null = null;
   if (found && up) {
-    fit = finalFit(g, up, A, B, metric);
+    const fit = finalFit(g, up, A, B, metric);
     A = fit.A;
     B = fit.B;
-    const floorFrac = fit.inliers / Math.max(1, g.nValid);
-    if (fit.inliers < 12 || floorFrac < 0.012) found = false;
+    // a real floor is a solid region, not a thin ring of coincidental inliers
+    const { solid, qSpan } = solidFloorCells(g, up, A, B);
+    if (fit.inliers < 12 || solid < Math.max(12, MIN_SOLID_FLOOR * g.nValid) || qSpan < 0.06) found = false;
   }
   let fallback = false;
   if (!found || !up) {
     fallback = true;
     up = prior ?? upFromPitchRoll(0, 0);
-    const fb = fallbackLine(g, up, metric);
+    const fb = fallbackLine(g, metric);
     A = fb.A;
     B = fb.B;
-    fit = null;
   }
 
   // ---- scale -------------------------------------------------------------

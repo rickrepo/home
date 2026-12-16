@@ -15,7 +15,8 @@ function makeClient() {
     onProgress: (p) => { progress.push(p); },
     worker: {
       forceDevice: (q.get('device') as any) || undefined,
-      matteSessionOptions: q.get('matteOpts') ? JSON.parse(q.get('matteOpts')!) : undefined,
+      matteWasmFallback: q.get('matteFallback') ? JSON.parse(q.get('matteFallback')!) : undefined,
+      debugFailWebGpuOnce: q.has('debugFail'),
       wasmThreads: q.get('threads') ? Number(q.get('threads')) : undefined,
       dtype: {
         depth: (q.get('depth') as any) || undefined,

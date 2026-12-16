@@ -20,20 +20,62 @@ export interface InpaintOptions {
   maxSize?: number;
 }
 
+/**
+ * Channels per pixel in the working images: R, G, B plus a texture-energy channel E (scaled local
+ * luma standard deviation). E takes part in patch matching and is voted like a colour. Without it
+ * SSD + averaging has a well known bias: a slightly blurry estimate matches flat sources (walls,
+ * leather) better than the correct textured ones (carpet, wood grain) and the fill collapses into
+ * smooth blobs. With E, "textured" stays textured even when the colour estimate is still soft.
+ */
+const C = 4;
+/** weight of the texture-energy channel relative to colour (applied when the channel is built) */
+const E_GAIN = 2.5;
+/** proximity prior: a source a full region-width away costs like this RMS colour error per channel */
+const PROX_RMS = 10;
+
 interface Level {
   w: number;
   h: number;
-  /** interleaved RGB, float */
+  /** interleaved R,G,B,E float */
   img: Float32Array;
   hole: Uint8Array;
   guide: Uint8Array | null;
+}
+
+/** Fills channel E of the known pixels with E_GAIN * local luma std-dev (5x5, known pixels only). */
+function computeEnergy(l: Level): void {
+  const { w, h, img, hole } = l;
+  const n = w * h;
+  const k = new Float32Array(n);
+  const m1 = new Float32Array(n);
+  const m2 = new Float32Array(n);
+  const tmp = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (hole[i]) continue;
+    const y = 0.299 * img[i * C] + 0.587 * img[i * C + 1] + 0.114 * img[i * C + 2];
+    k[i] = 1;
+    m1[i] = y;
+    m2[i] = y * y;
+  }
+  boxBlur(k, w, h, 2, k, tmp);
+  boxBlur(m1, w, h, 2, m1, tmp);
+  boxBlur(m2, w, h, 2, m2, tmp);
+  for (let i = 0; i < n; i++) {
+    if (hole[i] || k[i] <= 1e-6) {
+      img[i * C + 3] = 0;
+      continue;
+    }
+    const mu = m1[i] / k[i];
+    const v = m2[i] / k[i] - mu * mu;
+    img[i * C + 3] = E_GAIN * Math.sqrt(v > 0 ? v : 0);
+  }
 }
 
 function downLevel(l: Level): Level {
   const { w, h, img, hole, guide } = l;
   const W = (w + 1) >> 1;
   const H = (h + 1) >> 1;
-  const oimg = new Float32Array(W * H * 3);
+  const oimg = new Float32Array(W * H * C);
   const ohole = new Uint8Array(W * H);
   const oguide = guide ? new Uint8Array(W * H) : null;
   for (let Y = 0; Y < H; Y++) {
@@ -56,8 +98,8 @@ function downLevel(l: Level): Level {
       if (s > 0) {
         const inv = 1 / s;
         for (let c = 0; c < 3; c++) {
-          oimg[I * 3 + c] =
-            (img[i0 * 3 + c] * k0 + img[i1 * 3 + c] * k1 + img[i2 * 3 + c] * k2 + img[i3 * 3 + c] * k3) * inv;
+          oimg[I * C + c] =
+            (img[i0 * C + c] * k0 + img[i1 * C + c] * k1 + img[i2 * C + c] * k2 + img[i3 * C + c] * k3) * inv;
         }
       }
       if (oguide && guide) {
@@ -66,7 +108,9 @@ function downLevel(l: Level): Level {
       }
     }
   }
-  return { w: W, h: H, img: oimg, hole: ohole, guide: oguide };
+  const out: Level = { w: W, h: H, img: oimg, hole: ohole, guide: oguide };
+  computeEnergy(out);
+  return out;
 }
 
 /** Fill hole pixels of `fine` by bilinear upsampling of `coarse` (already complete). */
@@ -91,15 +135,107 @@ function upsampleInto(fine: Level, coarse: Level): void {
       let X1 = X0 + 1;
       if (X0 < 0) X0 = 0;
       if (X1 > W - 1) X1 = W - 1;
-      const a = (Y0 * W + X0) * 3;
-      const b = (Y0 * W + X1) * 3;
-      const c = (Y1 * W + X0) * 3;
-      const d = (Y1 * W + X1) * 3;
-      for (let k = 0; k < 3; k++) {
-        img[i * 3 + k] =
+      const a = (Y0 * W + X0) * C;
+      const b = (Y0 * W + X1) * C;
+      const c = (Y1 * W + X0) * C;
+      const d = (Y1 * W + X1) * C;
+      for (let k = 0; k < C; k++) {
+        img[i * C + k] =
           (cimg[a + k] * (1 - tx) + cimg[b + k] * tx) * (1 - ty) + (cimg[c + k] * (1 - tx) + cimg[d + k] * tx) * ty;
       }
     }
+  }
+}
+
+/**
+ * Onion-peel initialisation of the coarsest level: hole pixels are filled from the rim inwards,
+ * each copying the centre of the best matching source patch, where the match only looks at the
+ * pixels that are already known / filled (masked SSD, exhaustive search over a capped candidate
+ * set). This gives PatchMatch a textured, structure-continuing start; starting from a smooth
+ * diffusion fill alone makes it lock onto flat sources (walls, leather) and produce blur blobs.
+ */
+function onionPeel(lv: Level, patch: number, rng: () => number): void {
+  const { w, h, img, hole, guide } = lv;
+  const n = w * h;
+  const half = patch >> 1;
+  if (w < patch || h < patch) return;
+  const hf = new Float32Array(n);
+  for (let i = 0; i < n; i++) hf[i] = hole[i];
+  boxBlur(hf, w, h, half, hf);
+  const srcAll: number[] = [];
+  for (let y = half; y < h - half; y++) {
+    for (let x = half; x < w - half; x++) if (hf[y * w + x] <= 1e-6) srcAll.push(y * w + x);
+  }
+  if (srcAll.length === 0) return;
+  const inv = new Uint8Array(n);
+  let nHole = 0;
+  for (let i = 0; i < n; i++) {
+    inv[i] = 1 - hole[i];
+    nHole += hole[i];
+  }
+  if (nHole === 0) return;
+  const d = edtSq(inv, w, h);
+  const order = new Int32Array(nHole);
+  {
+    let k = 0;
+    for (let i = 0; i < n; i++) if (hole[i]) order[k++] = i;
+  }
+  order.sort((p, q) => d[p] - d[q] || p - q);
+  // cap the work: ~4M patch comparisons
+  const maxCand = Math.max(200, Math.floor(4e6 / nHole));
+  const filled = new Uint8Array(inv);
+  const offs = new Int32Array(patch * patch);
+  for (let k = 0; k < nHole; k++) {
+    const p = order[k];
+    const px = p % w;
+    const py = (p - px) / w;
+    const lab = guide ? guide[p] : 0;
+    // offsets of the patch pixels that are available on the target side
+    let no = 0;
+    for (let dy = -half; dy <= half; dy++) {
+      const yy = py + dy;
+      if (yy < 0 || yy >= h) continue;
+      for (let dx = -half; dx <= half; dx++) {
+        const xx = px + dx;
+        if (xx < 0 || xx >= w) continue;
+        if (filled[yy * w + xx]) offs[no++] = dy * w + dx;
+      }
+    }
+    if (no === 0) continue; // keeps the diffusion seed
+    let best = Infinity;
+    let bq = -1;
+    const total = srcAll.length;
+    const stride = total > maxCand ? total / maxCand : 1;
+    const jitter = stride > 1 ? (rng() % 1024) / 1024 : 0;
+    for (let pass = 0; pass < 2 && bq < 0; pass++) {
+      // pass 0 honours the guide labels, pass 1 (only if nothing matched) ignores them
+      for (let f = jitter * stride; f < total; f += stride) {
+        const q = srcAll[f | 0];
+        if (pass === 0 && guide && guide[q] !== lab) continue;
+        let dd = 0;
+        for (let o = 0; o < no; o++) {
+          const a = (p + offs[o]) * C;
+          const b = (q + offs[o]) * C;
+          const d0 = img[a] - img[b];
+          const d1 = img[a + 1] - img[b + 1];
+          const d2 = img[a + 2] - img[b + 2];
+          const d3 = img[a + 3] - img[b + 3];
+          dd += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+          if (dd >= best) break;
+        }
+        if (dd < best) {
+          best = dd;
+          bq = q;
+        }
+      }
+    }
+    if (bq >= 0) {
+      img[p * C] = img[bq * C];
+      img[p * C + 1] = img[bq * C + 1];
+      img[p * C + 2] = img[bq * C + 2];
+      img[p * C + 3] = img[bq * C + 3];
+    }
+    filled[p] = 1;
   }
 }
 
@@ -168,12 +304,19 @@ function solveLevel(
     return srcList[rng() % nValid];
   };
 
-  const rowLen = patch * 3;
+  const rowLen = patch * C;
+  // proximity prior (see PROX_RMS): linear in the source-target distance
+  const proxK = (PROX_RMS * PROX_RMS * patch * patch * 3) / Math.max(w, h);
   const pdist = (ti: number, si: number, best: number): number => {
-    let d = 0;
-    let a = (ti - half * w - half) * 3;
-    let b = (si - half * w - half) * 3;
-    const step = w * 3;
+    const tx = ti % w;
+    const sx = si % w;
+    const ddx = tx - sx;
+    const ddy = (ti - tx - (si - sx)) / w;
+    let d = proxK * Math.sqrt(ddx * ddx + ddy * ddy);
+    if (d >= best) return d;
+    let a = (ti - half * w - half) * C;
+    let b = (si - half * w - half) * C;
+    const step = w * C;
     for (let r = 0; r < patch; r++) {
       for (let k = 0; k < rowLen; k++) {
         const df = img[a + k] - img[b + k];
@@ -188,7 +331,7 @@ function solveLevel(
 
   const nnf = new Int32Array(n).fill(-1);
   const dist = new Float32Array(n);
-  const acc = new Float32Array(n * 3);
+  const acc = new Float32Array(n * C);
   const wsum = new Float32Array(n);
 
   // ---- initialise the field ----
@@ -238,33 +381,35 @@ function solveLevel(
       for (let t = 0; t < nTargets; t++) mean += dist[targets[t]];
       mean /= nTargets;
       // weights fall off for patches that match worse than typical
-      k = 1 / Math.max(mean * 0.6, patch * patch * 3 * 16);
+      k = 1 / Math.max(mean * 0.6, patch * patch * C * 16);
     }
     for (let t = 0; t < nTargets; t++) {
       const ti = targets[t];
       const si = nnf[ti];
       const wt = useDist ? Math.exp(-dist[ti] * k) + 1e-4 : 1;
       let a = ti - half * w - half;
-      let b = (si - half * w - half) * 3;
+      let b = (si - half * w - half) * C;
       for (let r = 0; r < patch; r++) {
         for (let c = 0; c < patch; c++) {
-          const p = a + c;
-          const q = b + c * 3;
-          acc[p * 3] += img[q] * wt;
-          acc[p * 3 + 1] += img[q + 1] * wt;
-          acc[p * 3 + 2] += img[q + 2] * wt;
-          wsum[p] += wt;
+          const p = (a + c) * C;
+          const q = b + c * C;
+          acc[p] += img[q] * wt;
+          acc[p + 1] += img[q + 1] * wt;
+          acc[p + 2] += img[q + 2] * wt;
+          acc[p + 3] += img[q + 3] * wt;
+          wsum[a + c] += wt;
         }
         a += w;
-        b += w * 3;
+        b += w * C;
       }
     }
     for (let i = 0; i < n; i++) {
       if (hole[i] && wsum[i] > 0) {
         const inv = 1 / wsum[i];
-        img[i * 3] = acc[i * 3] * inv;
-        img[i * 3 + 1] = acc[i * 3 + 1] * inv;
-        img[i * 3 + 2] = acc[i * 3 + 2] * inv;
+        img[i * C] = acc[i * C] * inv;
+        img[i * C + 1] = acc[i * C + 1] * inv;
+        img[i * C + 2] = acc[i * C + 2] * inv;
+        img[i * C + 3] = acc[i * C + 3] * inv;
       }
     }
   };
@@ -412,7 +557,7 @@ export function inpaint(rgba: RgbaImage, mask: GrayImage, opts?: InpaintOptions)
   const base: Level = {
     w,
     h,
-    img: new Float32Array(n * 3),
+    img: new Float32Array(n * C),
     hole: new Uint8Array(n),
     guide: opts?.guide ? new Uint8Array(n) : null,
   };
@@ -425,13 +570,15 @@ export function inpaint(rgba: RgbaImage, mask: GrayImage, opts?: InpaintOptions)
       const i = o + x;
       base.hole[i] = holeFull[so + x];
       if (!base.hole[i]) {
-        base.img[i * 3] = src[s4];
-        base.img[i * 3 + 1] = src[s4 + 1];
-        base.img[i * 3 + 2] = src[s4 + 2];
+        base.img[i * C] = src[s4];
+        base.img[i * C + 1] = src[s4 + 1];
+        base.img[i * C + 2] = src[s4 + 2];
       }
       if (base.guide) base.guide[i] = opts!.guide![so + x];
     }
   }
+
+  computeEnergy(base);
 
   // ---- pyramid ----
   const inv = new Uint8Array(n);
@@ -456,28 +603,23 @@ export function inpaint(rgba: RgbaImage, mask: GrayImage, opts?: InpaintOptions)
   {
     const top = levels[levels.length - 1];
     const tn = top.w * top.h;
-    const r = new Float32Array(tn);
-    const g = new Float32Array(tn);
-    const b = new Float32Array(tn);
+    const ch: Float32Array[] = [];
+    for (let c = 0; c < C; c++) ch.push(new Float32Array(tn));
     const wt = new Float32Array(tn);
     for (let i = 0; i < tn; i++) {
-      r[i] = top.img[i * 3];
-      g[i] = top.img[i * 3 + 1];
-      b[i] = top.img[i * 3 + 2];
+      for (let c = 0; c < C; c++) ch[c][i] = top.img[i * C + c];
       wt[i] = top.hole[i] ? 0 : 1;
     }
-    pushPull([r, g, b], wt, top.w, top.h, 2);
+    pushPull(ch, wt, top.w, top.h, 2);
     for (let i = 0; i < tn; i++) {
-      if (top.hole[i]) {
-        top.img[i * 3] = r[i];
-        top.img[i * 3 + 1] = g[i];
-        top.img[i * 3 + 2] = b[i];
-      }
+      if (top.hole[i]) for (let c = 0; c < C; c++) top.img[i * C + c] = ch[c][i];
     }
   }
 
-  // ---- coarse to fine ----
   const rng = makeRng(0x5eed1234);
+  onionPeel(levels[levels.length - 1], patch, rng);
+
+  // ---- coarse to fine ----
   let prev: { nnf: Int32Array; w: number; h: number } | null = null;
   let last: SolveResult | null = null;
   for (let li = levels.length - 1; li >= 0; li--) {
@@ -508,12 +650,12 @@ export function inpaint(rgba: RgbaImage, mask: GrayImage, opts?: InpaintOptions)
         const s4 = (so + x) * 4;
         const k = 1 / wsum[i];
         // S on the ring = what the synthesis "thinks" the known pixel looks like
-        S[i * 3] = acc[i * 3] * k;
-        S[i * 3 + 1] = acc[i * 3 + 1] * k;
-        S[i * 3 + 2] = acc[i * 3 + 2] * k;
-        dr[i] = src[s4] - S[i * 3];
-        dg[i] = src[s4 + 1] - S[i * 3 + 1];
-        db[i] = src[s4 + 2] - S[i * 3 + 2];
+        S[i * C] = acc[i * C] * k;
+        S[i * C + 1] = acc[i * C + 1] * k;
+        S[i * C + 2] = acc[i * C + 2] * k;
+        dr[i] = src[s4] - S[i * C];
+        dg[i] = src[s4 + 1] - S[i * C + 1];
+        db[i] = src[s4 + 2] - S[i * C + 2];
         ring[i] = 1;
         haveRing = true;
       }
@@ -554,7 +696,7 @@ export function inpaint(rgba: RgbaImage, mask: GrayImage, opts?: InpaintOptions)
       for (let c = 0; c < 3; c++) {
         let d = c === 0 ? dr[i] : c === 1 ? dg[i] : db[i];
         d = d < -LIM ? -LIM : d > LIM ? LIM : d;
-        const v = S[i * 3 + c] + d;
+        const v = S[i * C + c] + d;
         od[s4 + c] = wt >= 1 ? v + 0.5 : od[s4 + c] * (1 - wt) + v * wt + 0.5;
       }
     }

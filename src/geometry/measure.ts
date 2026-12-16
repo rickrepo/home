@@ -140,30 +140,42 @@ export function estimateObject(mask: GrayImage, rect: Rect, depth: FloatImage, k
     if (interiorZ.length < 1) return empty;
   }
   interiorZ.sort((a, b) => a - b);
-  // drop interior outliers (holes in the mask seeing the background)
-  const zLo = sortedQuantile(interiorZ, 0.01);
-  const zHi = sortedQuantile(interiorZ, 0.99);
+  // clamp interior outliers (holes in the mask seeing the background) to Tukey-style fences;
+  // plain percentiles would clip the far corner of an obliquely seen object
+  const z05 = sortedQuantile(interiorZ, 0.05);
+  const z95 = sortedQuantile(interiorZ, 0.95);
+  const zLo = z05 - 0.5 * (z95 - z05) - 0.02;
+  const zHi = z95 + 0.5 * (z95 - z05) + 0.02;
   for (let i = 0; i < n; i++) if (z[i] > 0) z[i] = z[i] < zLo ? zLo : z[i] > zHi ? zHi : z[i];
-  // onion-peel outwards: rim pixels take the mean of already-known 4-neighbours
+  // onion-peel outwards: rim pixels are extrapolated linearly in INVERSE depth (exact for planes)
+  // from the two known pixels behind them in each 4-direction; falls back to the neighbour value.
+  const offs = [-1, 1, -mw, mw];
   for (let pass = 0; pass < radius + 2; pass++) {
-    let changed = false;
     const add: number[] = [];
     for (let y = minY; y <= maxY; y++)
       for (let x = minX; x <= maxX; x++) {
         const i = y * mw + x;
         if (!inside[i] || z[i] > 0) continue;
         let s = 0, c = 0;
-        if (x > 0 && z[i - 1] > 0) { s += z[i - 1]; c++; }
-        if (x < mw - 1 && z[i + 1] > 0) { s += z[i + 1]; c++; }
-        if (y > 0 && z[i - mw] > 0) { s += z[i - mw]; c++; }
-        if (y < mh - 1 && z[i + mw] > 0) { s += z[i + mw]; c++; }
+        for (let o = 0; o < 4; o++) {
+          if ((o === 0 && x < 1) || (o === 1 && x > mw - 2) || (o === 2 && y < 1) || (o === 3 && y > mh - 2)) continue;
+          const z1 = z[i + offs[o]];
+          if (!(z1 > 0)) continue;
+          let inv = 1 / z1;
+          const two = (o === 0 && x >= 2) || (o === 1 && x <= mw - 3) || (o === 2 && y >= 2) || (o === 3 && y <= mh - 3);
+          if (two) {
+            const z2 = z[i + 2 * offs[o]];
+            if (z2 > 0) inv = 2 / z1 - 1 / z2;
+          }
+          let zz = inv > 0 ? 1 / inv : zHi;
+          zz = zz < zLo ? zLo : zz > zHi ? zHi : zz;
+          s += zz;
+          c++;
+        }
         if (c) add.push(i, s / c);
       }
-    for (let j = 0; j < add.length; j += 2) {
-      z[add[j]] = add[j + 1];
-      changed = true;
-    }
-    if (!changed) break;
+    if (!add.length) break;
+    for (let j = 0; j < add.length; j += 2) z[add[j]] = add[j + 1];
   }
 
   // --- world points --------------------------------------------------------------------------
@@ -213,8 +225,8 @@ export function estimateObject(mask: GrayImage, rect: Rect, depth: FloatImage, k
   const sZ = zs.subarray(0, c).slice().sort();
   const latLo = sortedQuantile(sLat, 0.005);
   const latHi = sortedQuantile(sLat, 0.995);
-  const fwdLo = sortedQuantile(sFwd, 0.02);
-  const fwdHi = sortedQuantile(sFwd, 0.98);
+  const fwdLo = sortedQuantile(sFwd, 0.005);
+  const fwdHi = sortedQuantile(sFwd, 0.995);
   const yLo = sortedQuantile(sY, 0.005);
   const yHi = sortedQuantile(sY, 0.995);
 

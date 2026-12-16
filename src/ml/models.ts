@@ -39,12 +39,25 @@ export interface MlModelsConfig {
     decoderDtype: MlDtype;
     /** For a single positive tap: candidates covering more than this fraction of the image are treated as "background/whole scene" and avoided. */
     maxSingleTapArea: number;
+    /** For a single positive tap: prefer the largest candidate whose IoU score is within this margin of the best score. */
+    singleTapScoreMargin: number;
+    /** Same, for prompts with several / negative points (the points themselves constrain the mask, so the margin is wider). */
+    multiPromptScoreMargin: number;
   };
   matte: {
     id: string;
     dtype: DtypeByBackend;
-    /** Extra ONNX Runtime session options when running on WASM (memory tuning). */
-    wasmSessionOptions: Record<string, unknown>;
+    /** What the network outputs: raw logits (sigmoid is applied by us) or already a 0..1 probability. */
+    output: 'logits' | 'probability';
+    /**
+     * BiRefNet-lite at 1024x1024 needs far more than the 4 GB a WASM heap can address (measured:
+     * ~8.8 GB peak on native CPU, `std::bad_alloc` in the browser), so it is WebGPU-only.
+     * Without WebGPU, `matte()` rejects immediately (nothing is downloaded) unless a smaller
+     * model is configured here, e.g.
+     *   { id: 'onnx-community/ISNet-ONNX', dtype: 'q8', output: 'probability' }   // 44 MB, AGPL-3.0 (!)
+     * Check the licence of whatever you put here; that is why none is enabled by default.
+     */
+    wasmFallback: { id: string; dtype: MlDtype; output: 'logits' | 'probability' } | null;
     /** Dispose the (large) matte session after this many ms without use. 0 = right after each call, Infinity = never. */
     idleUnloadMs: number;
   };
@@ -66,12 +79,16 @@ export const ML_MODELS: MlModelsConfig = {
     // decoder: fp32 16.5 MB | q8 4.9 MB
     decoderDtype: 'fp32',
     maxSingleTapArea: 0.6,
+    singleTapScoreMargin: 0.05,
+    multiPromptScoreMargin: 0.15,
   },
   matte: {
     id: 'onnx-community/BiRefNet_lite-ONNX',
     // fp16 114 MB | fp32 224 MB (no quantized export exists)
+    // (the wasm entry is only used if you force it; see wasmFallback)
     dtype: { webgpuF16: 'fp16', webgpu: 'fp32', wasm: 'fp32' },
-    wasmSessionOptions: { enableCpuMemArena: false, enableMemPattern: false },
+    output: 'logits',
+    wasmFallback: null,
     idleUnloadMs: 30_000,
   },
 };

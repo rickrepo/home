@@ -11,7 +11,9 @@ from PIL import Image, ImageDraw, ImageFilter
 OBJECTS = {
     'ottoman': dict(image='room1.jpg', poly=[(758, 688), (766, 681), (952, 681), (1038, 738), (1040, 778), (1035, 792),
                                              (1034, 850), (1020, 860), (990, 858), (985, 850), (830, 852), (825, 868),
-                                             (790, 870), (784, 850), (783, 800), (760, 762), (755, 700)]),
+                                             (790, 870), (776, 852), (764, 800), (755, 752), (755, 700)],
+                    # rough "what should be here" labels for the inpaint guide: 0 = floor, 1 = everything else
+                    floor=[(742, 1000), (742, 738), (965, 738), (965, 705), (1500, 722), (1500, 1000)]),
 }
 
 def sloppy_mask(size, poly, low=256):
@@ -34,7 +36,11 @@ def prep(fix, work):
         m = sloppy_mask(im.size, o['poly'])
         np.asarray(m).tofile(os.path.join(work, name + '.mask.bin'))
         m.save(os.path.join(work, name + '.mask.png'))
-        meta[name] = dict(image=base, width=im.size[0], height=im.size[1])
+        meta[name] = dict(image=base, width=im.size[0], height=im.size[1], guide='floor' in o)
+        if 'floor' in o:
+            g = Image.new('L', im.size, 1)
+            ImageDraw.Draw(g).polygon(o['floor'], fill=0)
+            np.asarray(g).tofile(os.path.join(work, name + '.guide.bin'))
     json.dump(meta, open(os.path.join(work, 'meta.json'), 'w'))
 
 def zoom(im, box, k=4):

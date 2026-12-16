@@ -24,7 +24,7 @@ import ortPlainMjs from 'onnxruntime-web/ort-wasm-simd-threaded.mjs?url';
 
 import type { GrayImage, RawDepth } from '../core/types';
 import { ML_MODELS, type DtypeByBackend, type MlDtype, type MlModelKey } from './models';
-import { candidateStats, fitSize, selectCandidate, upsampleLogitsToAlpha } from './imageops';
+import { candidateStats, clipAlphaToBox, fitSize, selectCandidate, upsampleLogitsToAlpha } from './imageops';
 import type {
   MlBackendInfo, MlImage, MlProgress, MlRequest, MlRequestEnvelope, MlResponse, MlWorkerOptions,
   SegBox, SegPoint, SegResult,
@@ -134,6 +134,7 @@ async function loadModel(key: MlModelKey): Promise<Loaded> {
   const p = (async (): Promise<Loaded> => {
     const b = await getBackend();
     const progress_callback = progressReporter(key);
+    console.debug(`[ml] loading ${key} on ${b.device}${b.fp16 ? ' (fp16)' : ''}`);
     const o = options.dtype ?? {};
     let model: any, id: string;
     if (key === 'depth') {
@@ -152,11 +153,9 @@ async function loadModel(key: MlModelKey): Promise<Loaded> {
         progress_callback,
       } as any);
     } else {
-      id = ML_MODELS.matte.id;
-      model = await AutoModel.from_pretrained(id, {
-        device: b.device, dtype: o.matte ?? pickDtype(ML_MODELS.matte.dtype, b), progress_callback,
-        session_options: b.device === 'wasm' ? { ...ML_MODELS.matte.wasmSessionOptions, ...(options.matteSessionOptions ?? {}) } : {},
-      } as any);
+      const m = matteSpec(b);
+      id = m.id;
+      model = await AutoModel.from_pretrained(id, { device: b.device, dtype: m.dtype, progress_callback } as any);
     }
     stage('init', key);
     const processor: any = await AutoProcessor.from_pretrained(id, {} as any);
@@ -170,6 +169,21 @@ async function loadModel(key: MlModelKey): Promise<Loaded> {
   loaded[key] = p;
   p.catch(() => { if (loaded[key] === p) delete loaded[key]; });
   return p;
+}
+
+/** Which matte model to use on this backend (throws when none can run). */
+function matteSpec(b: MlBackendInfo): { id: string; dtype: MlDtype; output: 'logits' | 'probability' } {
+  const cfg = ML_MODELS.matte;
+  if (b.device === 'webgpu') {
+    return { id: cfg.id, dtype: options.dtype?.matte ?? pickDtype(cfg.dtype, b), output: cfg.output };
+  }
+  const fb = options.matteWasmFallback ?? cfg.wasmFallback;
+  if (fb) return fb;
+  if (options.dtype?.matte) return { id: cfg.id, dtype: options.dtype.matte, output: cfg.output };
+  throw new Error(
+    'the HQ matte model needs WebGPU, which is not available on this device ' +
+    '(it does not fit in WASM memory). Use the segmentation mask instead.',
+  );
 }
 
 async function unloadModel(key: MlModelKey) {
@@ -193,13 +207,17 @@ async function switchToWasm(reason: string) {
  * Runs a GPU-capable job. On failure the model is dropped (a failed session may be unusable);
  * if we were on WebGPU we switch everything to WASM once and retry.
  */
-async function guarded<T>(key: MlModelKey, fn: () => Promise<T>): Promise<T> {
+async function guarded<T>(key: MlModelKey, fn: () => Promise<T>, allowFallback = true): Promise<T> {
   try {
+    if (options.debugFailWebGpuOnce && allowFallback && !fellBack && (await getBackend()).device === 'webgpu') {
+      await loadModel(key);
+      throw new Error('simulated WebGPU failure (debugFailWebGpuOnce)');
+    }
     return await fn();
   } catch (e) {
     await unloadModel(key);
     const b = await getBackend();
-    if (b.device === 'webgpu' && !fellBack && options.forceDevice !== 'webgpu') {
+    if (allowFallback && b.device === 'webgpu' && !fellBack && options.forceDevice !== 'webgpu') {
       console.warn('[ml] WebGPU job failed, retrying on WASM:', e);
       await switchToWasm(errText(e));
       try {
@@ -374,12 +392,12 @@ async function runSegPoints(points: SegPoint[], box?: SegBox): Promise<SegResult
   const sx = st.netW / st.width, sy = st.netH / st.height;
   const pts: Array<{ x: number; y: number; label: number }> =
     points.map((p) => ({ x: p.x * sx, y: p.y * sy, label: p.label }));
-  // The exported decoder has no `input_boxes` input. SAM's prompt encoder represents a box as two
-  // extra points with labels 2 (top-left corner) and 3 (bottom-right corner), so we do the same.
+  // The exported decoder has no `input_boxes` input (and its prompt encoder ignores SAM's corner
+  // labels 2/3), so a box is emulated: if there is no positive point we prompt with the box
+  // centre, we pick the candidate whose extent best matches the box, and clip the mask to the box.
   const prompt = [...pts];
-  if (box) {
-    prompt.push({ x: box.x * sx, y: box.y * sy, label: 2 });
-    prompt.push({ x: (box.x + box.width) * sx, y: (box.y + box.height) * sy, label: 3 });
+  if (box && !pts.some((p) => p.label === 1)) {
+    prompt.push({ x: (box.x + box.width / 2) * sx, y: (box.y + box.height / 2) * sy, label: 1 });
   }
   const n = prompt.length;
   const inputs: Record<string, any> = {
@@ -404,14 +422,18 @@ async function runSegPoints(points: SegPoint[], box?: SegBox): Promise<SegResult
   const validW = st.netW / cell, validH = st.netH / cell;
   const stats = candidateStats(
     logits, C, lw, lh, validW, validH, scores,
-    pts.map((p) => ({ x: p.x / cell, y: p.y / cell, label: p.label as 0 | 1 })),
+    prompt.map((p) => ({ x: p.x / cell, y: p.y / cell, label: p.label as 0 | 1 })),
   );
   const t1 = performance.now();
   const candidate = selectCandidate(stats, {
     singlePositiveTap: !box && points.length === 1 && points[0].label === 1,
     maxSingleTapArea: ML_MODELS.segment.maxSingleTapArea,
+    singleTapScoreMargin: ML_MODELS.segment.singleTapScoreMargin,
+    multiPromptScoreMargin: ML_MODELS.segment.multiPromptScoreMargin,
+    box: box && [box.x * sx / cell, box.y * sy / cell, (box.x + box.width) * sx / cell, (box.y + box.height) * sy / cell],
   });
   const data = upsampleLogitsToAlpha(logits, lw, lh, validW, validH, st.width, st.height, candidate * lw * lh);
+  if (box) clipAlphaToBox(data, st.width, st.height, box, Math.max(2, Math.max(st.width, st.height) / 256));
   disposeTensors(out.pred_masks, out.iou_scores, inputs.input_points, inputs.input_labels);
   return {
     mask: { width: st.width, height: st.height, data },
@@ -432,7 +454,10 @@ async function runMatte(image: MlImage): Promise<GrayImage> {
   const width = image.width, height = image.height;
   let raw: RawImage | null = null;
   try {
+    // No WASM fallback for the matte: it cannot run there, and a matte failure (e.g. GPU out of
+    // memory on a phone) must not push depth / segmentation onto the CPU.
     return await guarded('matte', async () => {
+      const spec = matteSpec(await getBackend());
       const { model, processor } = await loadModel('matte');
       stage('run', 'matte');
       const size = (processor.image_processor ?? processor).size ?? { width: 1024, height: 1024 };
@@ -448,10 +473,17 @@ async function runMatte(image: MlImage): Promise<GrayImage> {
       for (let i = 0; i < logits.length; i += 1013) {
         if (!Number.isFinite(logits[i])) throw new Error('matte model produced non-finite values');
       }
+      if (spec.output === 'probability') {
+        // bring 0..1 probabilities into logit space so one resampler serves both kinds
+        for (let i = 0; i < logits.length; i++) {
+          const p = Math.min(1 - 1e-4, Math.max(1e-4, logits[i]));
+          logits[i] = Math.log(p / (1 - p));
+        }
+      }
       const data = upsampleLogitsToAlpha(logits, ow, oh, ow, oh, width, height);
       disposeTensors(pixel_values, t);
       return { width, height, data };
-    });
+    }, false);
   } finally {
     const idle = ML_MODELS.matte.idleUnloadMs;
     if (idle <= 0) await unloadModel('matte');
@@ -500,7 +532,7 @@ async function handle(req: MlRequest): Promise<{ result: unknown; transfer?: Tra
     }
     case 'preload':
       for (const k of req.which) {
-        await guardedLoad(k);
+        await guarded(k, () => loadModel(k), k !== 'matte');
       }
       return { result: null };
     case 'unload':
@@ -512,11 +544,6 @@ async function handle(req: MlRequest): Promise<{ result: unknown; transfer?: Tra
     default:
       throw new Error(`ml: unknown op ${(req as any).op}`);
   }
-}
-
-/** Loading can fail on WebGPU too (session creation): same one-shot fallback as for runs. */
-function guardedLoad(key: MlModelKey) {
-  return guarded(key, () => loadModel(key));
 }
 
 self.onmessage = (ev: MessageEvent<MlRequestEnvelope>) => {
