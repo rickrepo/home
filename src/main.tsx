@@ -39,5 +39,15 @@ function App() {
 render(<App />, document.getElementById('app')!);
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  // The service worker caches the app for offline use and adds the cross-origin-isolation headers that static
+  // hosts like GitHub Pages can't send (they let the CPU fallback use multiple threads). Those headers only
+  // apply to pages the worker controls, so reload once when it first takes over.
+  const wasControlled = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!wasControlled && !self.crossOriginIsolated && !sessionStorage.getItem('sw-reloaded')) {
+      sessionStorage.setItem('sw-reloaded', '1');
+      location.reload();
+    }
+  });
   window.addEventListener('load', () => void navigator.serviceWorker.register('./sw.js').catch(() => {}));
 }

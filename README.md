@@ -26,9 +26,12 @@ node tests/e2e/run.mjs   # end-to-end in headless Chromium, real models (needs n
 npm run build      # static site in dist/
 ```
 
-**On a phone** the page must be served over HTTPS. `.github/workflows/pages.yml` deploys to GitHub Pages on
-pushes to `main` (enable Pages → Source: GitHub Actions once). Then "Add to Home Screen" to install it.
-First use downloads the models once (≈ 55–140 MB depending on the GPU path) and caches them.
+**On a phone** the page must be served over HTTPS. It is published with GitHub Pages:
+`.github/workflows/pages.yml` builds, tests and deploys on every push to the default branch. One-time setup:
+repo **Settings → Pages → Build and deployment → Source: GitHub Actions**. The site is then at
+`https://<owner>.github.io/<repo>/` — open it on the phone and use **Add to Home Screen** to install it.
+First use downloads the models once (≈ 55–140 MB depending on the GPU path) and caches them; after that the app
+opens offline.
 
 ## Architecture
 
